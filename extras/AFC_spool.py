@@ -1767,6 +1767,7 @@ class AFCSpool:
             and cur_lane.spool_id is None
             and not cur_lane.color):
             cur_lane.material = self.afc.default_material_type
+            cur_lane.color = '#000000'
             cur_lane.weight = 1000 # Defaulting weight to 1000 upon load
 
         if (self.afc.spoolman is not None
