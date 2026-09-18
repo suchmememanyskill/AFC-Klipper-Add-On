@@ -612,6 +612,7 @@ class MockAFC:
         self.finish_tail_on_runout = False
         self.tail_size = 0.0
         self.purge_tail = True
+        self.clear_spool_after_eject = True
         self.td1_when_loaded = False
         self.home_to_tool = True
         self.homing_enabled = True

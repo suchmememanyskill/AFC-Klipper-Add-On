@@ -242,7 +242,6 @@ def _make_afc_lane(fullname="AFC_stepper lane1"):
     lane.color_mode = ""
     lane.custom_load_cmd = None
     lane.filament_id = ""
-    lane.supports_lane_unload = True
     return lane
 
 
@@ -293,20 +292,6 @@ class TestGetToolheadPreSensorState:
 
 
 class TestAFCLaneInit:
-    def test_lane_unload_supported_by_default(self):
-        afc = MockAFC()
-        afc.load_to_hub = False
-        printer = MockPrinter(afc=afc)
-        config = MockConfig(
-            name="AFC_stepper lane1",
-            printer=printer,
-            values={"unit": "Turtle_1:0"},
-        )
-
-        lane = AFCLane(config)
-
-        assert lane.supports_lane_unload is True
-
     def test_lane_name_extracted_from_fullname(self):
         lane = _make_afc_lane("AFC_stepper lane1")
         assert lane.name == "lane1"
