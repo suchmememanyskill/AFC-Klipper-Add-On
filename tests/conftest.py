@@ -19,7 +19,7 @@ import pathlib
 import queue
 import sys
 import types
-from typing import Callable
+from typing import Any, Callable, Dict
 from unittest.mock import MagicMock, patch  # noqa: F401
 
 import pytest
@@ -585,6 +585,7 @@ class MockAFC:
         self.save_vars = MagicMock()
         self.tool_cmds: dict = {}
         self.VarFile = "/tmp/afc_test_vars"
+        self.config_save_method = "afc"
         # LED colour defaults
         self.led_fault = "1,0,0,0"
         self.led_ready = "0,1,0,0"
@@ -817,6 +818,25 @@ class MockConfig:
             error_str = f"Option '{option}' in section '{self.section}' must have {count} elements"
             raise KlipperError(error_str)
         return result
+
+    def getchoice(
+        self,
+        option: str,
+        choices: Dict[Any, Any],
+        default: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        """
+        Return a configured value mapped through the allowed choices.
+
+        :param option: Config option name
+        :param choices: Mapping of allowed raw values to returned values
+        :param default: Default raw value
+        :param kwargs: Unused ConfigWrapper compatibility arguments
+        :return Any: Mapped configuration value
+        """
+        val = self._values.get(option, default)
+        return choices[val]
 
     def error(self, msg):
         from configfile import error as KlipperError
