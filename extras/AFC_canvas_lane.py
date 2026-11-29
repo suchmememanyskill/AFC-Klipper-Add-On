@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING, Any, Optional
 import configfile
 
 if TYPE_CHECKING:
+    from configfile import ConfigWrapper
+
     from extras.AFC_utils import AFCGcmd
 
 CONFIG_ERROR = getattr(configfile, "error", Exception)
@@ -32,8 +34,6 @@ except Exception:
 
 
 class AFCCanvasLane(AFCLane):
-    cmd_AFC_CANVAS_TOOL_LOAD_help = "CANVAS-specific tool load for a lane"
-    cmd_AFC_CANVAS_TOOL_UNLOAD_help = "CANVAS-specific tool unload for a lane"
     DEFAULT_ODOMETER_POLL_INTERVAL = 0.05
     DEFAULT_ODOMETER_LOAD_THRESHOLD = 3
     DEFAULT_EXTRUDER_FEED_CHUNK = 1.0
@@ -45,7 +45,12 @@ class AFCCanvasLane(AFCLane):
     GPIO_PIN_MIN_TIME = 2
     LED_PWM_CYCLE_TIME = 0.01
 
-    def __init__(self, config):
+    def __init__(self, config: ConfigWrapper) -> None:
+        """
+        Configure the CANVAS lane's motor, LEDs and odometer.
+
+        :param config: CANVAS lane configuration
+        """
         super().__init__(config)
         self.drv8833_object_name = config.get("drv8833", None)
         if self.drv8833_object_name is None:
@@ -96,26 +101,6 @@ class AFCCanvasLane(AFCLane):
 
         self.disengage_distance = config.getfloat("disengage_distance", 1.0)
         self.pulse_before_unload = config.getboolean("pulse_before_unload", True)
-
-        if self.custom_load_cmd is None:
-            self.custom_load_cmd = f"AFC_CANVAS_TOOL_LOAD LANE={self.name}"
-        if self.custom_unload_cmd is None:
-            self.custom_unload_cmd = f"AFC_CANVAS_TOOL_UNLOAD LANE={self.name}"
-
-        self.afc.gcode.register_mux_command(
-            "AFC_CANVAS_TOOL_LOAD",
-            "LANE",
-            self.name,
-            self.cmd_AFC_CANVAS_TOOL_LOAD,
-            desc=self.cmd_AFC_CANVAS_TOOL_LOAD_help,
-        )
-        self.afc.gcode.register_mux_command(
-            "AFC_CANVAS_TOOL_UNLOAD",
-            "LANE",
-            self.name,
-            self.cmd_AFC_CANVAS_TOOL_UNLOAD,
-            desc=self.cmd_AFC_CANVAS_TOOL_UNLOAD_help,
-        )
 
         self._register_frontend_compat_aliases()
         self._load_state = False
@@ -432,13 +417,17 @@ class AFCCanvasLane(AFCLane):
     def _cutter_sensor_engaged(self):
         return bool(getattr(self.unit_obj, "cutter_sensor_state", False))
 
-    def cmd_AFC_CANVAS_TOOL_LOAD(self, gcmd):
+    def canvas_tool_load(self, gcmd: AFCGcmd) -> tuple[bool, str]:
+        """
+        Load this lane's filament into the toolhead, retrying with recovery moves.
+
+        :param gcmd: command context the moves run through
+        :return tuple: (success, error message when unsuccessful)
+        """
         self.select_lane(gcmd=gcmd)
 
         if self._cutter_sensor_engaged():
-            self.afc.error.handle_lane_failure(
-                self, "CANVAS tool load failed: cutter sensor is engaged.", gcmd=gcmd)
-            return
+            return False, "CANVAS tool load failed: cutter sensor is engaged."
 
         if self.afc.park:
             self.afc.run_script(
@@ -447,8 +436,8 @@ class AFCCanvasLane(AFCLane):
         for load_attempt in range(self.load_attempts):
             self.logger.info(f"Attempting CANVAS tool load for {self.name}, try {load_attempt+1}/{self.load_attempts}")
             if self.get_toolhead_pre_sensor_state():
-                return
-            
+                return True, ""
+
             start = self.reactor.monotonic()
             self.canvas_motor.drv8833_set_speed(self.short_moves_speed)
             toolhead_sensor_load_fail = False
@@ -474,7 +463,7 @@ class AFCCanvasLane(AFCLane):
 
             if toolhead_sensor_load_fail:
                 continue
-            
+
             self.canvas_motor.drv8833_set_speed(0.0)
             self.loaded_to_hub = True
 
@@ -528,11 +517,10 @@ class AFCCanvasLane(AFCLane):
                 continue
 
             self.disengage_motors(1.0, gcmd)
-            return # Success
+            return True, ""
 
         # Failure case
-        self.afc.error.handle_lane_failure(
-            self, f"CANVAS tool load failed after {self.load_attempts} attempts.", gcmd=gcmd)
+        return False, f"CANVAS tool load failed after {self.load_attempts} attempts."
 
     def run_cutter_sequence(self, gcmd: AFCGcmd) -> bool:
         """
@@ -580,19 +568,12 @@ class AFCCanvasLane(AFCLane):
         finally:
             self.canvas_motor.drv8833_set_speed(0.0)
 
-    def cmd_AFC_CANVAS_TOOL_UNLOAD(self, gcmd: Any) -> None:
+    def canvas_tool_unload(self, gcmd: AFCGcmd) -> tuple[bool, str]:
         """
-        Unload filament from a CANVAS lane.
+        Unload this lane's filament from the toolhead, retrying per attempt.
 
-        Usage
-        -------
-        `AFC_CANVAS_TOOL_UNLOAD LANE=<lane>`
-
-        Example
-        -------
-        ```
-        AFC_CANVAS_TOOL_UNLOAD LANE=lane1
-        ```
+        :param gcmd: command context the moves run through
+        :return tuple: (success, error message when unsuccessful)
         """
         self.select_lane(gcmd=gcmd)
         self.disable_buffer()
@@ -604,15 +585,13 @@ class AFCCanvasLane(AFCLane):
             error_message = (
                 "CANVAS tool unload failed: cutter sensor is engaged before cutting."
             )
-            self.afc.error.handle_lane_failure(self, error_message, gcmd=gcmd)
-            return
+            return False, error_message
 
         if not self.run_cutter_sequence(gcmd):
             error_message = (
                 "CANVAS tool unload failed: cutter sensor did not disengage after cutting."
             )
-            self.afc.error.handle_lane_failure(self, error_message, gcmd=gcmd)
-            return
+            return False, error_message
 
         self._run_post_cut_macros(gcmd)
 
@@ -644,13 +623,12 @@ class AFCCanvasLane(AFCLane):
 
                 self.loaded_to_hub = False
                 self.disengage_motors(-1.0, gcmd)
-                return  # Success
+                return True, ""
             except TimeoutError as error:
                 self.logger.warning(f"CANVAS tool unload failed during {failed_operation}: {error}.")
 
         # Failure case
-        self.afc.error.handle_lane_failure(
-            self, f"CANVAS tool unload failed after {self.load_attempts} attempts.", gcmd=gcmd)
+        return False, f"CANVAS tool unload failed after {self.load_attempts} attempts."
 
     def get_status(self, eventtime=None, save_to_file=False):
         response = super().get_status(eventtime=eventtime, save_to_file=save_to_file)

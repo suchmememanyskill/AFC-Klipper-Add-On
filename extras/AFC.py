@@ -2005,8 +2005,7 @@ class afc:
                       cur_extruder: AFCExtruder, load_to_gears: bool=False, *,
                       gcmd: AFCGcmd) -> bool:
         """
-        This function controls the loading sequence and allows for custom gcode commands to be executed
-        during the loading process.
+        Load filament using the configured command, unit hook or standard sequence.
 
         :param cur_lane: The lane object to be loaded.
         :param cur_hub: The hub object associated with the lane.
@@ -2033,25 +2032,9 @@ class afc:
 
         # Placeholder for custom load sequence
         if cur_lane.custom_load_cmd:
-            load_state_commands = (
-                f"\nSet the lane as unloaded with:\nUNSET_LANE_LOADED LANE={cur_lane.name}"
-                f"\nOr set the lane as loaded with:\nSET_LANE_LOADED LANE={cur_lane.name}"
-            )
-            if cur_lane.status == AFCLaneState.ERROR:
-                message = f"Cannot load lane {cur_lane.name}: lane is in an error state."
-                self.error.AFC_error(message + load_state_commands, pause=False)
-                return False
-
             self.logger.info("Running custom load command for lane {}".format(cur_lane.name))
 
             self.run_script(cur_lane.custom_load_cmd, gcmd=gcmd)
-            if cur_lane.status == AFCLaneState.ERROR:
-                message = (
-                    f"Custom load command for lane {cur_lane.name} left the lane in an error state."
-                )
-                self.logger.warning(message + load_state_commands)
-                return False
-
             if cur_lane.get_toolhead_pre_sensor_state():
                 cur_lane.status = AFCLaneState.TOOL_LOADED
                 self.save_vars()
@@ -2494,16 +2477,16 @@ class afc:
         return False
 
     def unload_sequence(self, cur_lane: AFCLane, cur_hub: afc_hub, cur_extruder: AFCExtruder,
-                        *, cold_unload: bool=False, gcmd: AFCGcmd):
+                        *, cold_unload: bool=False, gcmd: AFCGcmd) -> bool:
         """
-        This function controls the unloading sequence and allows for custom gcode commands to be executed
-        during the loading process.
+        Unload filament using the configured command, unit hook or standard sequence.
 
-        :param cur_lane: The lane object to be loaded.
+        :param cur_lane: The lane object to be unloaded.
         :param cur_hub: The hub object associated with the lane.
         :param cur_extruder: The extruder object associated with the lane.
         :param cold_unload: Request an unload without heating on supported units.
         :param gcmd: command context to run unload macros through, if any
+        :return bool: True when unloading succeeds, otherwise False
         """
 
         if (cold_unload
@@ -2543,10 +2526,7 @@ class afc:
             self.logger.info("Running custom unload command for lane {}".format(cur_lane.name))
 
             cur_lane.status = AFCLaneState.TOOL_UNLOADING
-            self.run_script(f"{cur_lane.custom_unload_cmd} COLD_UNLOAD={int(cold_unload)}",
-                            gcmd=gcmd)
-            if cur_lane.status == AFCLaneState.ERROR:
-                return False
+            self.run_script(cur_lane.custom_unload_cmd, gcmd=gcmd)
 
             if self.post_unload_macro is not None:
                 self.run_script(self.post_unload_macro, gcmd=gcmd)

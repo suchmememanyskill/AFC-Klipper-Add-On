@@ -10,6 +10,8 @@ from extras.AFC_respond import AFCprompt
 if TYPE_CHECKING:
     from gcode import GCodeCommand
 
+    from extras.AFC_canvas_lane import AFCCanvasLane
+    from extras.AFC_extruder import AFCExtruder
     from extras.AFC_utils import AFCGcmd
 
 CONFIG_ERROR = getattr(configfile, "error", Exception)
@@ -26,6 +28,7 @@ except Exception:
 try:
     from extras.AFC_lane import (
         AFCMoveWarning,
+        AFCLaneState,
         AssistActive,
         MoveDirection,
         SpeedMode,
@@ -189,6 +192,89 @@ class afcCanvas(afcUnit):
         speed_data = lane.get_speed_accel(SpeedMode.LONG)
         speed = speed_data[0] if isinstance(speed_data, tuple) else speed_data
         return getattr(lane, "_canvas_move_until")(endstop, distance, speed, gcmd)
+
+    def unit_load_lane(self, cur_lane: AFCCanvasLane, cur_extruder: AFCExtruder,
+                       load_to_gears: bool=False, *, gcmd: AFCGcmd) -> bool:
+        """
+        Check and record a CANVAS toolhead load or report its failure.
+
+        :param cur_lane: Lane to load
+        :param cur_extruder: Extruder the lane loads into
+        :param load_to_gears: Gear-only loading is not supported by CANVAS
+        :param gcmd: command context this load is running under
+        :return bool: True on a verified load, False on failure
+        """
+        if load_to_gears:
+            error_str = f"Lane {cur_lane.name}: canvas does not support gear-only loading."
+            self.afc.error.AFC_error(error_str, pause=self.afc.function.in_print(), gcmd=gcmd)
+            return False
+
+        load_state_commands = (
+            f"\nSet the lane as unloaded with:\nUNSET_LANE_LOADED LANE={cur_lane.name}"
+            f"\nOr set the lane as loaded with:\nSET_LANE_LOADED LANE={cur_lane.name}"
+        )
+        if cur_lane.status == AFCLaneState.ERROR:
+            message = f"Cannot load lane {cur_lane.name}: lane is in an error state."
+            self.afc.error.AFC_error(message + load_state_commands, pause=False, gcmd=gcmd)
+            return False
+
+        self.logger.info(f"Running CANVAS load sequence for lane {cur_lane.name}")
+        success, error_message = cur_lane.canvas_tool_load(gcmd)
+        if not success:
+            self.afc.error.handle_lane_failure(cur_lane, error_message, gcmd=gcmd)
+
+        if (not success
+            or cur_lane.status == AFCLaneState.ERROR):
+            message = (f"CANVAS load sequence for lane {cur_lane.name} "
+                       "left the lane in an error state.")
+            self.logger.warning(message + load_state_commands)
+            return False
+
+        if not cur_lane.get_toolhead_pre_sensor_state():
+            message = ("CANVAS load did not trigger pre extruder gear toolhead sensor, "
+                       "CHECK FILAMENT PATH\n||=====||====||==>--||\nTRG   LOAD   HUB   TOOL")
+            message += ("\nTo resolve set lane loaded with "
+                        f"`SET_LANE_LOADED LANE={cur_lane.name}` macro.")
+            message += ("\nManually move filament until filament is right before toolhead extruder "
+                        "gears,\nthen load into extruder gears with extrude button in your gui of "
+                        "choice until the color fully changes")
+            if self.afc.function.in_print():
+                message += "\nOnce filament is fully loaded click resume to continue printing"
+            self.afc.error.handle_lane_failure(cur_lane, message, gcmd=gcmd)
+            return False
+
+        cur_lane.status = AFCLaneState.TOOL_LOADED
+        self.afc.save_vars()
+        return True
+
+    def unit_unload_lane(self, cur_lane: AFCCanvasLane, cur_extruder: AFCExtruder, *,
+                         gcmd: AFCGcmd) -> bool:
+        """
+        Unload a CANVAS lane and record success or report failure.
+
+        :param cur_lane: Lane to unload
+        :param cur_extruder: Extruder the lane is loaded into
+        :param gcmd: command context this unload is running under
+        :return bool: True on success, False on failure
+        """
+        self.logger.info(f"Running CANVAS unload sequence for lane {cur_lane.name}")
+        cur_lane.status = AFCLaneState.TOOL_UNLOADING
+
+        success, error_message = cur_lane.canvas_tool_unload(gcmd)
+        if not success:
+            self.afc.error.handle_lane_failure(cur_lane, error_message, gcmd=gcmd)
+
+        if (not success
+            or cur_lane.status == AFCLaneState.ERROR):
+            return False
+
+        if self.afc.post_unload_macro is not None:
+            self.afc.run_script(self.afc.post_unload_macro, gcmd=gcmd)
+
+        cur_lane.set_tool_unloaded(normal_toolchange=True, gcmd=gcmd)
+        cur_lane.status = AFCLaneState.NONE
+        self.afc.save_vars()
+        return True
 
     def lane_not_ready(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         """

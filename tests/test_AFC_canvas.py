@@ -663,3 +663,187 @@ class TestAFCCanvasCalibrateTD1:
         assert lane.mock_calls == []
         assert canvas_unit.logger.messages == []
         canvas_unit.afc.gcode.run_script_from_command.assert_not_called()
+
+
+class TestAFCCanvasUnitLoadLane:
+    @pytest.fixture
+    def recovery_commands(self):
+        return ("\nSet the lane as unloaded with:\nUNSET_LANE_LOADED LANE=lane1"
+                "\nOr set the lane as loaded with:\nSET_LANE_LOADED LANE=lane1")
+
+    @pytest.mark.parametrize("printing", [False, True])
+    def test_rejects_gear_only_loading(self, canvas_system_objects, printing):
+        unit, lane = canvas_system_objects
+        lane.status = AFCLaneState.LOADED
+        lane.canvas_tool_load = MagicMock()
+        unit.afc.function.in_print.return_value = printing
+        gcmd = MagicMock()
+
+        assert unit.unit_load_lane(lane, lane.extruder_obj, load_to_gears=True, gcmd=gcmd) is False
+
+        unit.afc.error.AFC_error.assert_called_once_with(
+            "Lane lane1: canvas does not support gear-only loading.", pause=printing, gcmd=gcmd)
+        lane.canvas_tool_load.assert_not_called()
+        unit.afc.save_vars.assert_not_called()
+        assert lane.status == AFCLaneState.LOADED
+        assert unit.logger.messages == []
+
+    def test_rejects_lane_already_in_error(self, canvas_system_objects, recovery_commands):
+        unit, lane = canvas_system_objects
+        lane.status = AFCLaneState.ERROR
+        lane.canvas_tool_load = MagicMock()
+        gcmd = MagicMock()
+
+        assert unit.unit_load_lane(lane, lane.extruder_obj, gcmd=gcmd) is False
+
+        unit.afc.error.AFC_error.assert_called_once_with(
+            "Cannot load lane lane1: lane is in an error state." + recovery_commands,
+            pause=False, gcmd=gcmd)
+        lane.canvas_tool_load.assert_not_called()
+        unit.afc.save_vars.assert_not_called()
+        assert lane.status == AFCLaneState.ERROR
+        assert unit.logger.messages == []
+
+    @pytest.mark.parametrize("success", [False, True])
+    def test_lane_failure_shows_recovery_commands(
+        self, canvas_system_objects, recovery_commands, success
+    ):
+        unit, lane = canvas_system_objects
+        lane.status = AFCLaneState.TOOL_LOADING
+        lane.get_toolhead_pre_sensor_state = MagicMock(return_value=True)
+        lane.canvas_tool_load = MagicMock(return_value=(False, "CANVAS tool load failed."))
+        gcmd = MagicMock()
+        if success:
+            def report_sensor_error(_gcmd):
+                lane.status = AFCLaneState.ERROR
+                return True, ""
+
+            lane.canvas_tool_load.side_effect = report_sensor_error
+
+        assert unit.unit_load_lane(lane, lane.extruder_obj, gcmd=gcmd) is False
+
+        lane.canvas_tool_load.assert_called_once_with(gcmd)
+        lane.get_toolhead_pre_sensor_state.assert_not_called()
+        unit.afc.save_vars.assert_not_called()
+        if success:
+            assert lane.status == AFCLaneState.ERROR
+            unit.afc.error.handle_lane_failure.assert_not_called()
+        else:
+            assert lane.status == AFCLaneState.TOOL_LOADING
+            unit.afc.error.handle_lane_failure.assert_called_once_with(
+                lane, "CANVAS tool load failed.", gcmd=gcmd)
+        assert unit.logger.messages == [
+            ("info", "Running CANVAS load sequence for lane lane1"),
+            ("warning", "CANVAS load sequence for lane lane1 left the lane in an error state."
+             + recovery_commands),
+        ]
+
+    @pytest.mark.parametrize("printing", [False, True])
+    def test_rejects_load_when_sensor_clears(self, canvas_system_objects, printing):
+        unit, lane = canvas_system_objects
+        lane.status = AFCLaneState.TOOL_LOADING
+        lane.canvas_tool_load = MagicMock(return_value=(True, ""))
+        lane.get_toolhead_pre_sensor_state = MagicMock(return_value=False)
+        unit.afc.function.in_print.return_value = printing
+        unit.afc.error.handle_lane_failure.side_effect = (
+            lambda failed_lane, *args, **kwargs: setattr(failed_lane, "status", AFCLaneState.ERROR))
+        gcmd = MagicMock()
+
+        assert unit.unit_load_lane(lane, lane.extruder_obj, gcmd=gcmd) is False
+
+        message = (
+            "CANVAS load did not trigger pre extruder gear toolhead sensor, CHECK FILAMENT PATH"
+            "\n||=====||====||==>--||\nTRG   LOAD   HUB   TOOL"
+            "\nTo resolve set lane loaded with `SET_LANE_LOADED LANE=lane1` macro."
+            "\nManually move filament until filament is right before toolhead extruder gears,"
+            "\nthen load into extruder gears with extrude button in your gui of choice"
+            " until the color fully changes"
+        )
+        if printing:
+            message += "\nOnce filament is fully loaded click resume to continue printing"
+        unit.afc.error.handle_lane_failure.assert_called_once_with(lane, message, gcmd=gcmd)
+        unit.afc.save_vars.assert_not_called()
+        assert lane.status == AFCLaneState.ERROR
+        assert unit.logger.messages == [("info", "Running CANVAS load sequence for lane lane1")]
+
+    def test_records_verified_load(self, canvas_system_objects):
+        unit, lane = canvas_system_objects
+        lane.status = AFCLaneState.TOOL_LOADING
+        lane.canvas_tool_load = MagicMock(return_value=(True, ""))
+        lane.get_toolhead_pre_sensor_state = MagicMock(return_value=True)
+        gcmd = MagicMock()
+
+        assert unit.unit_load_lane(lane, lane.extruder_obj, gcmd=gcmd) is True
+
+        lane.canvas_tool_load.assert_called_once_with(gcmd)
+        lane.get_toolhead_pre_sensor_state.assert_called_once_with()
+        unit.afc.save_vars.assert_called_once_with()
+        unit.afc.error.handle_lane_failure.assert_not_called()
+        assert lane.status == AFCLaneState.TOOL_LOADED
+        assert unit.logger.messages == [("info", "Running CANVAS load sequence for lane lane1")]
+
+
+class TestAFCCanvasUnitUnloadLane:
+    @pytest.mark.parametrize("post_macro", [None, "MY_POST_MACRO"])
+    def test_records_successful_unload(self, canvas_system_objects, post_macro):
+        unit, lane = canvas_system_objects
+        lane.status = AFCLaneState.TOOL_LOADED
+        lane.canvas_tool_unload = MagicMock(return_value=(True, ""))
+        unit.afc.post_unload_macro = post_macro
+        events = MagicMock()
+        unit.afc.run_script = events.run_script
+        lane.set_tool_unloaded = events.set_tool_unloaded
+        unit.afc.save_vars = events.save_vars
+        gcmd = MagicMock()
+
+        def unload(_gcmd):
+            assert lane.status == AFCLaneState.TOOL_UNLOADING
+            return True, ""
+
+        lane.canvas_tool_unload.side_effect = unload
+
+        assert unit.unit_unload_lane(lane, lane.extruder_obj, gcmd=gcmd) is True
+
+        lane.canvas_tool_unload.assert_called_once_with(gcmd)
+        expected_calls = [
+            call.set_tool_unloaded(normal_toolchange=True, gcmd=gcmd), call.save_vars(),
+        ]
+        if post_macro:
+            expected_calls.insert(0, call.run_script("MY_POST_MACRO", gcmd=gcmd))
+        assert events.mock_calls == expected_calls
+        unit.afc.error.handle_lane_failure.assert_not_called()
+        assert lane.status == AFCLaneState.NONE
+        assert unit.logger.messages == [("info", "Running CANVAS unload sequence for lane lane1")]
+
+    @pytest.mark.parametrize("success", [False, True])
+    def test_preserves_lane_state_on_failure(self, canvas_system_objects, success):
+        unit, lane = canvas_system_objects
+        lane.status = AFCLaneState.TOOL_LOADED
+        lane.tool_loaded = True
+        unit.afc.post_unload_macro = "MY_POST_MACRO"
+        unit.afc.run_script = MagicMock()
+        lane.set_tool_unloaded = MagicMock()
+        lane.canvas_tool_unload = MagicMock(return_value=(False, "CANVAS tool unload failed."))
+        gcmd = MagicMock()
+        if success:
+            def report_sensor_error(_gcmd):
+                lane.status = AFCLaneState.ERROR
+                return True, ""
+
+            lane.canvas_tool_unload.side_effect = report_sensor_error
+
+        assert unit.unit_unload_lane(lane, lane.extruder_obj, gcmd=gcmd) is False
+
+        lane.canvas_tool_unload.assert_called_once_with(gcmd)
+        lane.set_tool_unloaded.assert_not_called()
+        unit.afc.run_script.assert_not_called()
+        unit.afc.save_vars.assert_not_called()
+        assert lane.tool_loaded is True
+        if success:
+            assert lane.status == AFCLaneState.ERROR
+            unit.afc.error.handle_lane_failure.assert_not_called()
+        else:
+            assert lane.status == AFCLaneState.TOOL_UNLOADING
+            unit.afc.error.handle_lane_failure.assert_called_once_with(
+                lane, "CANVAS tool unload failed.", gcmd=gcmd)
+        assert unit.logger.messages == [("info", "Running CANVAS unload sequence for lane lane1")]

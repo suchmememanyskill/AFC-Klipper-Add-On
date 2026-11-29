@@ -110,6 +110,7 @@ def _make_canvas_lane(name="lane1"):
 
 def _make_configured_canvas_lane(monkeypatch, **config_values):
     afc = MockAFC()
+    afc.gcode.register_mux_command = MagicMock()
     printer = MockPrinter(afc=afc)
     printer._objects["drv8833 motor"] = MagicMock()
     pins = MagicMock()
@@ -123,8 +124,8 @@ def _make_configured_canvas_lane(monkeypatch, **config_values):
         lane.reactor = printer.get_reactor()
         lane.name = "lane1"
         lane.fullname = "AFC_canvas_lane lane1"
-        lane.custom_load_cmd = None
-        lane.custom_unload_cmd = None
+        lane.custom_load_cmd = config.get("custom_load_cmd", None)
+        lane.custom_unload_cmd = config.get("custom_unload_cmd", None)
 
     monkeypatch.setattr(AFCLane, "__init__", mock_lane_init)
     values = {
@@ -544,27 +545,31 @@ class TestAFCCanvasLaneApplyCanvasLed:
         ]
 
 
-class TestAFCCanvasLaneCmdAfcCanvasToolLoad:
-    def test_runs_extruder_move_after_sensor_triggers(self):
-        lane = _make_canvas_lane()
-        lane.get_toolhead_pre_sensor_state = MagicMock(
-            side_effect=[False, False, True]
-        )
+def _make_canvas_tool_lane(monkeypatch, sensor_states=None):
+    lane = _make_initialized_canvas_lane(monkeypatch)
+    lane.extruder_obj.tool_stn = 72.0
+    lane.extruder_obj.tool_load_speed = 25.0
+    lane.long_moves_speed = 80.0
+    if sensor_states is not None:
+        lane.get_toolhead_pre_sensor_state = MagicMock(side_effect=sensor_states)
+    return lane
 
-        def record_odometer_pulses(
-            distance,
-            speed,
-            label,
-            wait_tool=True,
-        ) -> None:
-            lane.odometer_count = lane.odometer_load_threshold + 1
 
-        lane.afc.move_e_pos.side_effect = record_odometer_pulses
+class TestAFCCanvasLaneCanvasToolLoad:
+    def test_loads_after_sensor_triggers_and_feeds_extruder(self, monkeypatch):
+        lane = _make_canvas_tool_lane(monkeypatch, sensor_states=[False, False, True])
+        lane.loaded_to_hub = False
 
-        AFCCanvasLane.cmd_AFC_CANVAS_TOOL_LOAD(lane, MagicMock())
+        def record_extruder_feed(distance, speed, label, wait_tool=True):
+            lane.odometer_count = 4
 
-        lane.afc._check_extruder_temp.assert_not_called()
-        assert lane.get_toolhead_pre_sensor_state.call_count == 3
+        lane.afc.move_e_pos.side_effect = record_extruder_feed
+        gcmd = MagicMock()
+
+        result = lane.canvas_tool_load(gcmd)
+
+        assert result == (True, "")
+
         assert lane.afc.gcode.run_script_from_command.call_args_list == [
             call("AFC_PARK EXTRUDER=extruder")
         ]
@@ -572,10 +577,10 @@ class TestAFCCanvasLaneCmdAfcCanvasToolLoad:
             call(72.0, 25.0, "CANVAS tool load", wait_tool=True)
         ]
         assert lane.canvas_motor.drv8833_set_speed.call_args_list == [
-            call(20.0),
-            call(0.0),
-            call(0.0),
+            call(20.0), call(0.0),
         ]
+        lane.select_lane.assert_called_once_with(gcmd=gcmd)
+        lane.disengage_motors.assert_called_once_with(1.0, gcmd)
         assert lane.odometer_count == 4
         assert lane.loaded_to_hub is True
         assert lane.logger.messages == [
@@ -583,23 +588,213 @@ class TestAFCCanvasLaneCmdAfcCanvasToolLoad:
         ]
         lane.afc.error.handle_lane_failure.assert_not_called()
 
-    def test_stops_when_cutter_sensor_is_engaged(self):
-        lane = _make_canvas_lane()
+    def test_stops_when_cutter_sensor_is_engaged(self, monkeypatch):
+        lane = _make_canvas_tool_lane(monkeypatch)
         lane.unit_obj.cutter_sensor_state = True
+        gcmd = MagicMock()
 
-        AFCCanvasLane.cmd_AFC_CANVAS_TOOL_LOAD(lane, MagicMock())
+        result = lane.canvas_tool_load(gcmd)
 
+        assert result == (False, "CANVAS tool load failed: cutter sensor is engaged.")
+
+        lane.select_lane.assert_called_once_with(gcmd=gcmd)
         lane.get_toolhead_pre_sensor_state.assert_not_called()
         lane.afc.gcode.run_script_from_command.assert_not_called()
         lane.afc.move_e_pos.assert_not_called()
         lane.canvas_motor.drv8833_set_speed.assert_not_called()
-        lane.afc.error.handle_lane_failure.assert_called_once_with(
-            lane,
-            "CANVAS tool load failed: cutter sensor is engaged.",
-            gcmd=ANY,
-        )
-        assert lane.loaded_to_hub is False
+        lane.afc.error.handle_lane_failure.assert_not_called()
         assert lane.logger.messages == []
+
+    @pytest.mark.parametrize("unload_length, recovery_times_out", [
+        (None, False), (0.0, False), (30.0, False), (30.0, True),
+    ])
+    def test_fails_after_all_attempts_when_extruder_never_grabs_filament(
+        self, monkeypatch, unload_length, recovery_times_out
+    ):
+        lane = _make_canvas_tool_lane(
+            monkeypatch, sensor_states=[False, True, False, True, False, True])
+        lane.loaded_to_hub = False
+        lane.move_with_odometer = MagicMock()
+        if unload_length is not None:
+            lane.hub_obj = MagicMock(afc_bowden_length=0.0, afc_unload_bowden_length=unload_length)
+        if recovery_times_out:
+            lane.move_with_odometer.side_effect = TimeoutError()
+        gcmd = MagicMock()
+
+        result = lane.canvas_tool_load(gcmd)
+
+        assert result == (False, "CANVAS tool load failed after 3 attempts.")
+
+        assert lane.afc.move_e_pos.call_args_list == [
+            call(72.0, 25.0, "CANVAS tool load", wait_tool=True),
+            call(-40.0, 20.0, "CANVAS tool unload", wait_tool=True),
+        ] * 3
+        assert lane.disengage_motors.call_args_list == [
+            call(1.0, gcmd), call(-1.0, gcmd),
+        ] * 3
+        if unload_length:
+            assert lane.move_with_odometer.call_args_list == [call(-30.0, 80.0, gcmd=gcmd)] * 3
+        else:
+            lane.move_with_odometer.assert_not_called()
+        assert lane.loaded_to_hub is True
+        assert lane.odometer_count == 0
+        expected_messages = []
+        for attempt in (1, 2, 3):
+            expected_messages.extend([
+                ("info", f"Attempting CANVAS tool load for lane1, try {attempt}/3"),
+                ("warning", "Odometer count after load is 0, which may mean the filament "
+                            "was not grabbed by the extruder. Attempting to unload."),
+            ])
+            if recovery_times_out:
+                expected_messages.append(
+                    ("warning", "CANVAS tool load recovery failed while retracting filament "
+                                "to the hub using the odometer."))
+        assert lane.logger.messages == expected_messages
+
+    def test_skips_zero_extruder_distances(self, monkeypatch):
+        lane = _make_canvas_tool_lane(monkeypatch, sensor_states=[False, True, True])
+        lane.loaded_to_hub = False
+        lane.extruder_obj.tool_stn = 0.0
+        lane.extruder_obj.tool_stn_unload = 0.0
+        gcmd = MagicMock()
+
+        assert lane.canvas_tool_load(gcmd) == (True, "")
+
+        lane.afc.move_e_pos.assert_not_called()
+        assert lane.disengage_motors.call_args_list == [call(1.0, gcmd), call(-1.0, gcmd)]
+        assert lane.loaded_to_hub is True
+        assert lane.odometer_count == 0
+        assert lane.logger.messages == [
+            ("info", "Attempting CANVAS tool load for lane1, try 1/3"),
+            ("warning", "Odometer count after load is 0, which may mean the filament "
+                        "was not grabbed by the extruder. Attempting to unload."),
+            ("info", "Attempting CANVAS tool load for lane1, try 2/3"),
+        ]
+
+    def test_load_succeeds_without_park_macro(self, monkeypatch):
+        lane = _make_canvas_tool_lane(monkeypatch, sensor_states=[False, False, True])
+        lane.afc.park = False
+        lane.loaded_to_hub = False
+
+        def record_extruder_feed(distance, speed, label, wait_tool=True):
+            lane.odometer_count = 4
+
+        lane.afc.move_e_pos.side_effect = record_extruder_feed
+        gcmd = MagicMock()
+
+        result = lane.canvas_tool_load(gcmd)
+
+        assert result == (True, "")
+
+        lane.afc.gcode.run_script_from_command.assert_not_called()
+        assert lane.loaded_to_hub is True
+        assert lane.odometer_count == 4
+        assert lane.logger.messages == [("info", "Attempting CANVAS tool load for lane1, try 1/3")]
+
+    def test_load_succeeds_immediately_when_sensor_already_triggered(self, monkeypatch):
+        lane = _make_canvas_tool_lane(monkeypatch, sensor_states=[True])
+        lane.loaded_to_hub = False
+        gcmd = MagicMock()
+
+        result = lane.canvas_tool_load(gcmd)
+
+        assert result == (True, "")
+
+        lane.canvas_motor.drv8833_set_speed.assert_not_called()
+        lane.afc.move_e_pos.assert_not_called()
+        lane.disengage_motors.assert_not_called()
+        assert lane.loaded_to_hub is False
+        assert lane.logger.messages == [
+            ("info", "Attempting CANVAS tool load for lane1, try 1/3")
+        ]
+
+    def test_load_feeds_bowden_length_once_sensor_triggers(self, monkeypatch):
+        lane = _make_canvas_tool_lane(monkeypatch, sensor_states=[False, False, True])
+        lane.loaded_to_hub = False
+        lane.hub_obj = MagicMock(afc_bowden_length=50.0, afc_unload_bowden_length=30.0)
+        lane._move_canvas_with_extruder_feed = MagicMock()
+
+        def record_extruder_feed(distance, speed, label, wait_tool=True):
+            lane.odometer_count = 4
+
+        lane.afc.move_e_pos.side_effect = record_extruder_feed
+        gcmd = MagicMock()
+
+        result = lane.canvas_tool_load(gcmd)
+
+        assert result == (True, "")
+
+        lane._move_canvas_with_extruder_feed.assert_called_once_with(
+            50.0, 20.0, 25.0, "CANVAS tool load extra move", gcmd)
+        assert lane.loaded_to_hub is True
+        assert lane.odometer_count == 4
+        assert lane.logger.messages == [("info", "Attempting CANVAS tool load for lane1, try 1/3")]
+
+    @pytest.mark.parametrize("recovery_times_out", [False, True])
+    def test_load_recovers_when_bowden_feed_times_out(self, monkeypatch, recovery_times_out):
+        lane = _make_canvas_tool_lane(
+            monkeypatch, sensor_states=[False, False, True, True])
+        lane.loaded_to_hub = False
+        lane.hub_obj = MagicMock(afc_bowden_length=50.0, afc_unload_bowden_length=30.0)
+        lane._move_canvas_with_extruder_feed = MagicMock(side_effect=TimeoutError())
+        lane.move_with_odometer = MagicMock()
+        if recovery_times_out:
+            lane.move_with_odometer.side_effect = TimeoutError()
+        gcmd = MagicMock()
+
+        result = lane.canvas_tool_load(gcmd)
+
+        assert result == (True, "")
+
+        lane.afc.move_e_pos.assert_called_once_with(
+            -50.0, 25.0, "CANVAS tool load recovery retract", wait_tool=True)
+        lane.move_with_odometer.assert_called_once_with(-30.0, 80.0, gcmd=gcmd)
+        assert lane.disengage_motors.call_args_list == [call(1.0, gcmd)]
+        assert lane.loaded_to_hub is True
+        expected_messages = [
+            ("info", "Attempting CANVAS tool load for lane1, try 1/3"),
+            ("warning", "CANVAS tool load timed out while moving filament from the hub "
+                        "to the extruder. Attempting recovery."),
+        ]
+        if recovery_times_out:
+            expected_messages.append(
+                ("warning", "CANVAS tool load recovery failed while retracting filament "
+                            "to the hub using the odometer."))
+        expected_messages.append(("info", "Attempting CANVAS tool load for lane1, try 2/3"))
+        assert lane.logger.messages == expected_messages
+
+    @pytest.mark.parametrize("recovery_times_out", [False, True])
+    def test_load_recovers_when_hub_move_times_out(self, monkeypatch, recovery_times_out):
+        lane = _make_canvas_tool_lane(monkeypatch)
+        lane.loaded_to_hub = False
+        lane.get_toolhead_pre_sensor_state = MagicMock(return_value=False)
+        lane.reactor = MagicMock()
+        lane.reactor.monotonic = MagicMock(
+            side_effect=[0.0, 31.0, 31.0, 62.0, 62.0, 93.0])
+        lane.move_with_odometer = MagicMock()
+        if recovery_times_out:
+            lane.move_with_odometer.side_effect = TimeoutError()
+        gcmd = MagicMock()
+
+        result = lane.canvas_tool_load(gcmd)
+
+        assert result == (False, "CANVAS tool load failed after 3 attempts.")
+
+        assert lane.move_with_odometer.call_args_list == [call(-30.0, 80.0, gcmd=gcmd)] * 3
+        lane.afc.move_e_pos.assert_not_called()
+        assert lane.loaded_to_hub is False
+        expected_messages = []
+        for attempt in (1, 2, 3):
+            expected_messages.extend([
+                ("info", f"Attempting CANVAS tool load for lane1, try {attempt}/3"),
+                ("warning", "CANVAS tool load timed out while moving filament to the hub. "
+                            "Attempting recovery."),
+            ])
+            if recovery_times_out:
+                expected_messages.append(
+                    ("warning", "CANVAS tool load recovery failed while retracting filament "
+                                "to the hub using the odometer."))
+        assert lane.logger.messages == expected_messages
 
 
 class TestAFCCanvasLaneRunCutterMacro:
@@ -747,13 +942,14 @@ class TestAFCCanvasLaneRunCutterSequence:
         ]
 
 
-class TestAFCCanvasLaneCmdAfcCanvasToolUnload:
+class TestAFCCanvasLaneCanvasToolUnload:
     def test_runs_macros_then_retracts(self, monkeypatch):
-        lane = _make_initialized_canvas_lane(monkeypatch)
-        lane.get_toolhead_pre_sensor_state = MagicMock(return_value=False)
-        lane.disengage_motors = MagicMock()
+        lane = _make_canvas_tool_lane(monkeypatch)
+        gcmd = MagicMock()
 
-        AFCCanvasLane.cmd_AFC_CANVAS_TOOL_UNLOAD(lane, MagicMock())
+        result = lane.canvas_tool_unload(gcmd)
+
+        assert result == (True, "")
 
         assert lane.afc.gcode.run_script_from_command.call_args_list == [
             call("AFC_CUT EXTRUDER=extruder"),
@@ -762,65 +958,136 @@ class TestAFCCanvasLaneCmdAfcCanvasToolUnload:
         assert lane.afc.move_e_pos.call_args_list == [
             call(-40.0, 20.0, "CANVAS tool unload", wait_tool=True)
         ]
-        lane.disengage_motors.assert_called_once_with(-1.0, ANY)
+        lane.select_lane.assert_called_once_with(gcmd=gcmd)
+        lane.disengage_motors.assert_called_once_with(-1.0, gcmd)
         assert lane.loaded_to_hub is False
+        lane.unit_obj.lane_unloading.assert_called_once_with(lane, gcmd=gcmd)
         assert lane.logger.messages == [
             ("info", "Attempting cutting filament, try 1/3"),
-            ("info", "Attempting CANVAS tool unload for lane1, try 1/3")
+            ("info", "Attempting CANVAS tool unload for lane1, try 1/3"),
         ]
         lane.afc.error.handle_lane_failure.assert_not_called()
 
     def test_stops_when_cutter_sensor_is_engaged(self, monkeypatch):
-        lane = _make_initialized_canvas_lane(monkeypatch)
-        lane.unit_obj.cutter_sensor_state = True
+        lane = _make_canvas_tool_lane(monkeypatch)
         events = MagicMock()
         lane._pulse_before_unload = events.pulse
         lane._cutter_sensor_engaged = events.cutter
         events.cutter.return_value = True
         lane.run_cutter_sequence = MagicMock()
-        lane._run_post_cut_macros = MagicMock()
-
         gcmd = MagicMock()
-        lane.cmd_AFC_CANVAS_TOOL_UNLOAD(gcmd)
+
+        result = lane.canvas_tool_unload(gcmd)
+
+        assert result == (False,
+                          "CANVAS tool unload failed: cutter sensor is engaged before cutting.")
 
         lane.select_lane.assert_called_once_with(gcmd=gcmd)
-        lane.afc._check_extruder_temp.assert_not_called()
         lane.disable_buffer.assert_called_once_with()
         lane.unit_obj.lane_unloading.assert_called_once_with(lane, gcmd=gcmd)
-        lane.run_cutter_sequence.assert_not_called()
-        lane._run_post_cut_macros.assert_not_called()
-        lane.afc.move_e_pos.assert_not_called()
-        lane.afc.error.handle_lane_failure.assert_called_once_with(
-            lane,
-            "CANVAS tool unload failed: cutter sensor is engaged before cutting.",
-            gcmd=gcmd,
-        )
         assert events.mock_calls == [call.pulse(), call.cutter()]
+        lane.run_cutter_sequence.assert_not_called()
+        lane.afc.gcode.run_script_from_command.assert_not_called()
+        lane.afc.move_e_pos.assert_not_called()
         assert lane.loaded_to_hub is True
         assert lane.logger.messages == []
 
     def test_stops_when_cutter_retries_fail(self, monkeypatch):
-        lane = _make_initialized_canvas_lane(monkeypatch)
+        lane = _make_canvas_tool_lane(monkeypatch)
         lane.run_cutter_sequence = MagicMock(return_value=False)
         lane._run_post_cut_macros = MagicMock()
-
         gcmd = MagicMock()
-        lane.cmd_AFC_CANVAS_TOOL_UNLOAD(gcmd)
 
-        lane.select_lane.assert_called_once_with(gcmd=gcmd)
-        lane.afc._check_extruder_temp.assert_not_called()
-        lane.disable_buffer.assert_called_once_with()
-        lane.unit_obj.lane_unloading.assert_called_once_with(lane, gcmd=gcmd)
+        result = lane.canvas_tool_unload(gcmd)
+
+        assert result == (
+            False, "CANVAS tool unload failed: cutter sensor did not disengage after cutting.",
+        )
+
         lane.run_cutter_sequence.assert_called_once_with(gcmd)
         lane._run_post_cut_macros.assert_not_called()
         lane.afc.move_e_pos.assert_not_called()
-        lane.afc.error.handle_lane_failure.assert_called_once_with(
-            lane,
-            "CANVAS tool unload failed: cutter sensor did not disengage after cutting.",
-            gcmd=gcmd,
-        )
         assert lane.loaded_to_hub is True
         assert lane.logger.messages == []
+
+    @pytest.mark.parametrize("bowden_length", [0.0, 60.0])
+    def test_hub_retract_without_extruder_retract(self, monkeypatch, bowden_length):
+        lane = _make_canvas_tool_lane(monkeypatch)
+        lane.extruder_obj.tool_stn_unload = 0.0
+        lane.hub_obj = MagicMock(afc_unload_bowden_length=bowden_length)
+        lane.move_with_odometer = MagicMock()
+        gcmd = MagicMock()
+
+        result = lane.canvas_tool_unload(gcmd)
+
+        assert result == (True, "")
+
+        lane.afc.move_e_pos.assert_not_called()
+        if bowden_length:
+            lane.move_with_odometer.assert_called_once_with(-60.0, 80.0, gcmd=gcmd)
+        else:
+            lane.move_with_odometer.assert_not_called()
+        assert lane.loaded_to_hub is False
+        assert lane.logger.messages == [
+            ("info", "Attempting cutting filament, try 1/3"),
+            ("info", "Attempting CANVAS tool unload for lane1, try 1/3"),
+        ]
+
+    def test_recovers_when_hub_retract_times_out(self, monkeypatch):
+        lane = _make_canvas_tool_lane(monkeypatch)
+        lane.hub_obj = MagicMock(afc_unload_bowden_length=60.0)
+        lane.move_with_odometer = MagicMock(side_effect=TimeoutError("stalled"))
+        lane.long_moves_speed = 80.0
+        gcmd = MagicMock()
+
+        result = lane.canvas_tool_unload(gcmd)
+
+        assert result == (False, "CANVAS tool unload failed after 3 attempts.")
+
+        assert lane.move_with_odometer.call_args_list == [
+            call(-60.0, 80.0, gcmd=gcmd),
+        ] * 3
+        lane.disengage_motors.assert_not_called()
+        assert lane.loaded_to_hub is True
+        assert lane.logger.messages == [
+            ("info", "Attempting cutting filament, try 1/3"),
+            ("info", "Attempting CANVAS tool unload for lane1, try 1/3"),
+            ("warning", "CANVAS tool unload failed during Canvas-unit retract: stalled."),
+            ("info", "Attempting CANVAS tool unload for lane1, try 2/3"),
+            ("warning", "CANVAS tool unload failed during Canvas-unit retract: stalled."),
+            ("info", "Attempting CANVAS tool unload for lane1, try 3/3"),
+            ("warning", "CANVAS tool unload failed during Canvas-unit retract: stalled."),
+        ]
+
+    def test_fails_after_all_attempts_when_toolhead_sensor_stays_triggered(self, monkeypatch):
+        lane = _make_canvas_tool_lane(monkeypatch)
+        lane.get_toolhead_pre_sensor_state = MagicMock(return_value=True)
+        gcmd = MagicMock()
+
+        result = lane.canvas_tool_unload(gcmd)
+
+        assert result == (False, "CANVAS tool unload failed after 3 attempts.")
+
+        assert lane.afc.move_e_pos.call_args_list == [
+            call(-40.0, 20.0, "CANVAS tool unload", wait_tool=True)
+        ] * 3
+        lane.disengage_motors.assert_not_called()
+        assert lane.loaded_to_hub is True
+        assert lane.logger.messages == [
+            ("info", "Attempting cutting filament, try 1/3"),
+            ("info", "Attempting CANVAS tool unload for lane1, try 1/3"),
+            ("warning", "CANVAS tool unload failed during check toolhead sensor: CANVAS "
+                        "tool unload failed to clear the shared toolhead sensor after "
+                        "extruder retract."),
+            ("info", "Attempting CANVAS tool unload for lane1, try 2/3"),
+            ("warning", "CANVAS tool unload failed during check toolhead sensor: CANVAS "
+                        "tool unload failed to clear the shared toolhead sensor after "
+                        "extruder retract."),
+            ("info", "Attempting CANVAS tool unload for lane1, try 3/3"),
+            ("warning", "CANVAS tool unload failed during check toolhead sensor: CANVAS "
+                        "tool unload failed to clear the shared toolhead sensor after "
+                        "extruder retract."),
+        ]
 
 
 class TestAFCCanvasLanePulseBeforeUnload:
@@ -867,6 +1134,20 @@ class TestAFCCanvasLanePulseBeforeUnload:
 
 
 class TestAFCCanvasLaneInit:
+    @pytest.mark.parametrize("load_cmd, unload_cmd", [
+        (None, None), ("MY_LOAD", "MY_UNLOAD"),
+    ])
+    def test_keeps_configured_custom_commands_without_adding_canvas_commands(
+        self, monkeypatch, load_cmd, unload_cmd
+    ):
+        lane = _make_configured_canvas_lane(
+            monkeypatch, custom_load_cmd=load_cmd, custom_unload_cmd=unload_cmd)
+
+        assert lane.custom_load_cmd == load_cmd
+        assert lane.custom_unload_cmd == unload_cmd
+        lane.afc.gcode.register_mux_command.assert_not_called()
+        assert lane.logger.messages == []
+
     def test_pulse_before_unload_defaults_to_true(self, monkeypatch):
         lane = _make_configured_canvas_lane(monkeypatch)
 

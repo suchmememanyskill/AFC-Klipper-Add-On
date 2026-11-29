@@ -117,54 +117,6 @@ class TestStateConstants:
         assert f"{State.TOOL_DOCK}" == "ToolDock"
 
 
-# ── load_sequence: custom command error-state guards ──────────────────────────────────
-
-class TestLoadSequenceCustomCommandErrorState:
-    @staticmethod
-    def _make_custom_load():
-        obj = _make_afc()
-        obj.gcode = MagicMock()
-        obj.error = MagicMock()
-        obj.logger = MagicMock()
-
-        lane = MagicMock()
-        lane.name = "lane1"
-        lane.custom_load_cmd = "CUSTOM_LOAD LANE=lane1"
-        lane.status = AFCLaneState.LOADED
-        return obj, lane
-
-    @staticmethod
-    def _assert_state_commands(message):
-        assert "UNSET_LANE_LOADED LANE=lane1" in message
-        assert "SET_LANE_LOADED LANE=lane1" in message
-
-    def test_refuses_custom_load_when_lane_already_in_error(self):
-        obj, lane = self._make_custom_load()
-        lane.status = AFCLaneState.ERROR
-
-        result = obj.load_sequence(lane, MagicMock(), MagicMock(), gcmd=MagicMock())
-
-        assert result is False
-        obj.gcode.run_script_from_command.assert_not_called()
-        obj.error.AFC_error.assert_called_once()
-        assert obj.error.AFC_error.call_args.kwargs["pause"] is False
-        self._assert_state_commands(obj.error.AFC_error.call_args.args[0])
-
-    def test_warns_and_stops_when_custom_load_sets_error(self):
-        obj, lane = self._make_custom_load()
-        obj.gcode.run_script_from_command.side_effect = (
-            lambda _command: setattr(lane, "status", AFCLaneState.ERROR)
-        )
-
-        result = obj.load_sequence(lane, MagicMock(), MagicMock(), gcmd=MagicMock())
-
-        assert result is False
-        obj.gcode.run_script_from_command.assert_called_once_with(lane.custom_load_cmd)
-        lane.get_toolhead_pre_sensor_state.assert_not_called()
-        obj.logger.warning.assert_called_once()
-        self._assert_state_commands(obj.logger.warning.call_args.args[0])
-
-
 # ── AFC_VERSION ───────────────────────────────────────────────────────────────
 
 class TestAfcVersion:
@@ -5667,7 +5619,7 @@ class TestColdUnloadSequence:
                                    gcmd=gcmd) is True
         assert events.mock_calls == [
             call.gcode("PARK_BEFORE_UNLOAD"), call.prepare_temperature(lane),
-            call.gcode("MY_UNLOAD COLD_UNLOAD=0"),
+            call.gcode("MY_UNLOAD"),
         ]
         lane.unit_obj.lane_unloading.assert_called_once_with(lane, gcmd=gcmd)
         lane.set_tool_unloaded.assert_called_once_with(normal_toolchange=True, gcmd=gcmd)
@@ -5679,34 +5631,6 @@ class TestColdUnloadSequence:
             ("warning", message),
             ("info", "Running custom unload command for lane lane1"),
         ]
-
-    @pytest.mark.parametrize("fails", [False, True])
-    def test_forwards_to_custom_command_and_preserves_lane_on_error(self, fails):
-        obj, lane, _ = _make_cold_unload_lane()
-        lane.custom_unload_cmd = "MY_UNLOAD LANE=lane1"
-        lane.tool_loaded = True
-        lane.set_tool_unloaded = MagicMock()
-        lane.disable_buffer = MagicMock()
-        obj._check_extruder_temp = MagicMock()
-        obj.save_vars = MagicMock()
-        if fails:
-            obj.gcode.run_script_from_command.side_effect = lambda _: setattr(
-                lane, "status", AFCLaneState.ERROR
-            )
-
-        gcmd = MagicMock()
-        assert obj.unload_sequence(lane, None, lane.extruder_obj, cold_unload=True,
-                                   gcmd=gcmd) is not fails
-        obj.gcode.run_script_from_command.assert_called_once_with("MY_UNLOAD LANE=lane1 COLD_UNLOAD=1")
-        obj._check_extruder_temp.assert_not_called()
-        if fails:
-            assert lane.status == AFCLaneState.ERROR
-            assert lane.tool_loaded is True
-            lane.set_tool_unloaded.assert_not_called()
-        else:
-            assert lane.status == AFCLaneState.NONE
-            lane.set_tool_unloaded.assert_called_once_with(normal_toolchange=True, gcmd=gcmd)
-        assert obj.logger.messages == [("info", "Running custom unload command for lane lane1")]
 
     @pytest.mark.parametrize("retract", ["Sensor move", "Buffer Move", "After extruder"])
     def test_boxturtle_retracts_only_after_cut(self, retract):
@@ -5790,7 +5714,7 @@ class TestUnloadSequenceCustomCmdPostUnloadMacro:
 
         afc.unload_sequence(lane, hub, extruder, gcmd=gcmd)
 
-        gcode_calls = [call("MY_CUSTOM_UNLOAD COLD_UNLOAD=0"), call("MY_POST_MACRO")]
+        gcode_calls = [call("MY_CUSTOM_UNLOAD"), call("MY_POST_MACRO")]
         assert afc.gcode.run_script_from_command.call_args_list == gcode_calls
         lane.set_tool_unloaded.assert_called_once_with(normal_toolchange=True, gcmd=gcmd)
 
@@ -5801,7 +5725,7 @@ class TestUnloadSequenceCustomCmdPostUnloadMacro:
 
         afc.unload_sequence(lane, hub, extruder, gcmd=gcmd)
 
-        gcode_calls = [call("MY_CUSTOM_UNLOAD COLD_UNLOAD=0")]
+        gcode_calls = [call("MY_CUSTOM_UNLOAD")]
         assert afc.gcode.run_script_from_command.call_args_list == gcode_calls
         lane.set_tool_unloaded.assert_called_once_with(normal_toolchange=True, gcmd=gcmd)
 
@@ -5822,7 +5746,7 @@ class TestUnloadSequenceCustomCmdPostUnloadMacro:
 
         assert events.mock_calls == [
             call.gcode("PARK_BEFORE_UNLOAD"), call.prepare_temperature(lane),
-            call.gcode("MY_UNLOAD COLD_UNLOAD=0"),
+            call.gcode("MY_UNLOAD"),
         ]
         lane.set_tool_unloaded.assert_called_once_with(normal_toolchange=True, gcmd=gcmd)
         assert lane.status == AFCLaneState.NONE
