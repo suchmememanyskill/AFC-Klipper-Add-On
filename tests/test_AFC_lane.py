@@ -228,6 +228,7 @@ def _make_afc_lane(fullname="AFC_stepper lane1"):
     lane.short_moves_speed = 50
     lane.short_moves_accel = 100
     lane._load_state = False
+    lane.status = AFCLaneState.NONE
     lane.runout_lane = None
     lane.tail_pending = False
     lane.skip_unload = False

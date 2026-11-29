@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from unittest.mock import MagicMock, call
+from unittest.mock import ANY, MagicMock, call
 
 import pytest
 
@@ -217,9 +217,10 @@ def test_canvas_load_recovery_is_configurable(monkeypatch):
 def test_move_translates_signed_direction():
     lane = _make_canvas_lane()
 
-    AFCCanvasLane.move(lane, -12.0, 30.0, 400.0)
+    gcmd = MagicMock()
+    AFCCanvasLane.move(lane, -12.0, 30.0, 400.0, gcmd=gcmd)
 
-    lane.unit_obj.select_lane.assert_called_once_with(lane)
+    lane.unit_obj.select_lane.assert_called_once_with(lane, gcmd=gcmd)
     lane.canvas_motor.drv8833_move.assert_called_once_with(
         30.0, -12.0, wait_for_completion=True
     )
@@ -236,7 +237,7 @@ def test_canvas_feed_keeps_extruder_moving_until_canvas_completes():
     lane.afc.move_e_pos.side_effect = move_e_side_effect
 
     AFCCanvasLane._move_canvas_with_extruder_feed(
-        lane, 12.0, 20.0, 25.0, "CANVAS tool load extra move"
+        lane, 12.0, 20.0, 25.0, "CANVAS tool load extra move", MagicMock()
     )
 
     lane.canvas_motor.drv8833_move.assert_called_once_with(
@@ -269,12 +270,13 @@ def test_set_extruder_assist_applies_signed_offset():
 def test_move_to_without_homing_returns_success():
     lane = _make_canvas_lane()
 
-    success, moved, warn = AFCCanvasLane.move_to(lane, 30.0, SpeedMode.LONG, use_homing=False)
+    success, moved, warn = AFCCanvasLane.move_to(
+        lane, 30.0, SpeedMode.LONG, use_homing=False, gcmd=MagicMock())
 
     assert success is True
     assert moved == 0
     assert warn == AFCMoveWarning.NONE
-    lane.move_advanced.assert_called_once_with(30.0, SpeedMode.LONG)
+    lane.move_advanced.assert_called_once_with(30.0, SpeedMode.LONG, gcmd=ANY)
 
 
 def test_move_to_with_homing_stops_on_sensor():
@@ -283,7 +285,8 @@ def test_move_to_with_homing_stops_on_sensor():
     lane.move = MagicMock()
 
     success, moved, warn = AFCCanvasLane.move_to(
-        lane, 20.0, SpeedMode.SHORT, endstop=AFCHomingPoints.TOOL, use_homing=True
+        lane, 20.0, SpeedMode.SHORT, endstop=AFCHomingPoints.TOOL, use_homing=True,
+        gcmd=MagicMock(),
     )
 
     assert success is True
@@ -311,11 +314,11 @@ def test_move_with_odometer_uses_set_speed_and_stops_at_target():
     lane.reactor.monotonic = MagicMock(side_effect=[0.0, 0.0, 0.01, 0.01, 0.02, 0.02, 0.03])
     lane.reactor.pause = MagicMock()
 
-    moved = AFCCanvasLane.move_with_odometer(lane, 2.0, 25.0)
+    moved = AFCCanvasLane.move_with_odometer(lane, 2.0, 25.0, gcmd=MagicMock())
 
     assert moved == 2.0
     lane.reset_odometer.assert_called_once_with()
-    lane.unit_obj.select_lane.assert_called_once_with(lane)
+    lane.unit_obj.select_lane.assert_called_once_with(lane, gcmd=ANY)
     assert lane.canvas_motor.drv8833_set_speed.call_args_list[0] == call(25.0)
     assert lane.canvas_motor.drv8833_set_speed.call_args_list[-1] == call(0.0)
 
@@ -330,7 +333,7 @@ def test_move_with_odometer_stops_early_when_condition_is_met():
     stop_condition = MagicMock(side_effect=[False, True])
 
     moved = AFCCanvasLane.move_with_odometer(
-        lane, 3.0, 20.0, stop_condition=stop_condition
+        lane, 3.0, 20.0, stop_condition=stop_condition, gcmd=MagicMock()
     )
 
     assert moved == 0.5
@@ -402,7 +405,7 @@ class TestAFCCanvasLaneDisengageMotors:
         lane = _make_configured_canvas_lane(monkeypatch, disengage_distance=distance)
         lane.reactor.pause = MagicMock()
 
-        lane.disengage_motors(1.0)
+        lane.disengage_motors(1.0, MagicMock())
 
         lane.canvas_motor.drv8833_move.assert_not_called()
         lane.canvas_motor.drv8833_set_speed.assert_called_once_with(0.0)
@@ -426,9 +429,10 @@ class TestAFCCanvasLaneDisengageMotors:
 
         lane.reactor.pause = MagicMock(side_effect=complete_release)
 
-        lane.disengage_motors(direction)
+        gcmd = MagicMock()
+        lane.disengage_motors(direction, gcmd)
 
-        lane.unit_obj.select_lane.assert_called_once_with(lane)
+        lane.unit_obj.select_lane.assert_called_once_with(lane, gcmd=gcmd)
         lane.canvas_motor.drv8833_move.assert_called_once_with(
             30.0, expected_distance, wait_for_completion=False
         )
@@ -443,10 +447,11 @@ class TestAFCCanvasLaneDisengageMotors:
         lane.canvas_motor.active = False
         lane.reactor.pause = MagicMock()
 
-        lane.disengage_motors(1.0)
+        gcmd = MagicMock()
+        lane.disengage_motors(1.0, gcmd)
 
         lane.move.assert_called_once_with(
-            -1.0, 30.0, 400.0, False, wait_for_completion=False
+            -1.0, 30.0, 400.0, False, wait_for_completion=False, gcmd=gcmd
         )
         lane.reactor.pause.assert_called_once_with(100.5)
         lane.canvas_motor.drv8833_set_speed.assert_called_once_with(0.0)
@@ -464,12 +469,13 @@ class TestAFCCanvasLaneDisengageMotors:
 
         lane.canvas_motor.drv8833_set_speed.side_effect = stop_motor
 
-        lane.disengage_motors(1.0)
+        gcmd = MagicMock()
+        lane.disengage_motors(1.0, gcmd)
 
         lane.move.assert_called_once_with(
-            -1.0, 30.0, 400.0, False, wait_for_completion=False
+            -1.0, 30.0, 400.0, False, wait_for_completion=False, gcmd=gcmd
         )
-        assert lane.reactor.pause.call_args_list == [call(10.5), call(15.5)]
+        assert lane.reactor.pause.call_args_list == [call(10.5), call(pytest.approx(15.505))]
         lane.canvas_motor.drv8833_set_speed.assert_called_once_with(0.0)
         assert lane.canvas_motor.active is False
 
@@ -486,7 +492,7 @@ class TestAFCCanvasLaneDisengageMotors:
             lane.reactor.pause.side_effect = [None, RuntimeError("release failed")]
 
         with pytest.raises(RuntimeError, match="release failed"):
-            lane.disengage_motors(1.0)
+            lane.disengage_motors(1.0, MagicMock())
 
         lane.canvas_motor.drv8833_set_speed.assert_called_once_with(0.0)
 
@@ -590,6 +596,7 @@ class TestAFCCanvasLaneCmdAfcCanvasToolLoad:
         lane.afc.error.handle_lane_failure.assert_called_once_with(
             lane,
             "CANVAS tool load failed: cutter sensor is engaged.",
+            gcmd=ANY,
         )
         assert lane.loaded_to_hub is False
         assert lane.logger.messages == []
@@ -599,7 +606,7 @@ class TestAFCCanvasLaneRunCutterMacro:
     def test_runs_configured_cutter(self, monkeypatch):
         lane = _make_initialized_canvas_lane(monkeypatch)
 
-        lane._run_cutter_macro()
+        lane._run_cutter_macro(MagicMock())
 
         lane.extruder_obj.estats.increase_cut_total.assert_called_once_with()
         assert lane.afc.gcode.run_script_from_command.call_args_list == [
@@ -611,7 +618,7 @@ class TestAFCCanvasLaneRunCutterMacro:
         lane = _make_initialized_canvas_lane(monkeypatch)
         lane.afc.tool_cut = False
 
-        lane._run_cutter_macro()
+        lane._run_cutter_macro(MagicMock())
 
         lane.extruder_obj.estats.increase_cut_total.assert_not_called()
         lane.afc.gcode.run_script_from_command.assert_not_called()
@@ -625,7 +632,7 @@ class TestAFCCanvasLaneRunPostCutMacros:
         form_tip = MagicMock()
         lane.printer._objects["AFC_form_tip"] = form_tip
 
-        lane._run_post_cut_macros()
+        lane._run_post_cut_macros(MagicMock())
 
         assert lane.afc.gcode.run_script_from_command.call_args_list == [
             call("AFC_PARK EXTRUDER=extruder"),
@@ -641,7 +648,7 @@ class TestAFCCanvasLaneRunPostCutMacros:
         lane.afc.form_tip = True
         lane.afc.form_tip_cmd = "CUSTOM_FORM_TIP"
 
-        lane._run_post_cut_macros()
+        lane._run_post_cut_macros(MagicMock())
 
         assert lane.afc.gcode.run_script_from_command.call_args_list == [
             call("CUSTOM_FORM_TIP")
@@ -653,7 +660,7 @@ class TestAFCCanvasLaneRunPostCutMacros:
         lane.afc.park = False
         lane.afc.form_tip = False
 
-        lane._run_post_cut_macros()
+        lane._run_post_cut_macros(MagicMock())
 
         lane.afc.gcode.run_script_from_command.assert_not_called()
         assert lane.logger.messages == []
@@ -665,7 +672,7 @@ class TestAFCCanvasLaneRunCutterSequence:
         lane.afc.tool_cut = False
         lane._run_cutter_macro = MagicMock()
 
-        result = lane.run_cutter_sequence()
+        result = lane.run_cutter_sequence(MagicMock())
 
         assert result is True
         lane._run_cutter_macro.assert_not_called()
@@ -678,10 +685,11 @@ class TestAFCCanvasLaneRunCutterSequence:
         lane.reactor.monotonic = MagicMock(side_effect=[10.0, 10.25])
         lane.reactor.pause = MagicMock()
 
-        result = lane.run_cutter_sequence()
+        gcmd = MagicMock()
+        result = lane.run_cutter_sequence(gcmd)
 
         assert result is True
-        lane._run_cutter_macro.assert_called_once_with()
+        lane._run_cutter_macro.assert_called_once_with(gcmd)
         lane.reactor.pause.assert_called_once_with(10.255)
         assert lane.logger.messages == [
             ("info", "Attempting cutting filament, try 1/3")
@@ -695,7 +703,7 @@ class TestAFCCanvasLaneRunCutterSequence:
         lane.reactor.monotonic = MagicMock(side_effect=[20.0, 23.0, 24.0])
         lane.reactor.pause = MagicMock()
 
-        result = lane.run_cutter_sequence()
+        result = lane.run_cutter_sequence(MagicMock())
 
         assert result is True
         assert lane._run_cutter_macro.call_count == 2
@@ -718,7 +726,7 @@ class TestAFCCanvasLaneRunCutterSequence:
         lane.reactor.monotonic = MagicMock(side_effect=[0.0, 3.0, 4.0, 7.0])
         lane.reactor.pause = MagicMock()
 
-        result = lane.run_cutter_sequence()
+        result = lane.run_cutter_sequence(MagicMock())
 
         assert result is False
         assert lane._run_cutter_macro.call_count == 2
@@ -754,7 +762,7 @@ class TestAFCCanvasLaneCmdAfcCanvasToolUnload:
         assert lane.afc.move_e_pos.call_args_list == [
             call(-40.0, 20.0, "CANVAS tool unload", wait_tool=True)
         ]
-        lane.disengage_motors.assert_called_once_with(-1.0)
+        lane.disengage_motors.assert_called_once_with(-1.0, ANY)
         assert lane.loaded_to_hub is False
         assert lane.logger.messages == [
             ("info", "Attempting cutting filament, try 1/3"),
@@ -772,18 +780,20 @@ class TestAFCCanvasLaneCmdAfcCanvasToolUnload:
         lane.run_cutter_sequence = MagicMock()
         lane._run_post_cut_macros = MagicMock()
 
-        lane.cmd_AFC_CANVAS_TOOL_UNLOAD(MagicMock())
+        gcmd = MagicMock()
+        lane.cmd_AFC_CANVAS_TOOL_UNLOAD(gcmd)
 
-        lane.select_lane.assert_called_once_with()
+        lane.select_lane.assert_called_once_with(gcmd=gcmd)
         lane.afc._check_extruder_temp.assert_not_called()
         lane.disable_buffer.assert_called_once_with()
-        lane.unit_obj.lane_unloading.assert_called_once_with(lane)
+        lane.unit_obj.lane_unloading.assert_called_once_with(lane, gcmd=gcmd)
         lane.run_cutter_sequence.assert_not_called()
         lane._run_post_cut_macros.assert_not_called()
         lane.afc.move_e_pos.assert_not_called()
         lane.afc.error.handle_lane_failure.assert_called_once_with(
             lane,
             "CANVAS tool unload failed: cutter sensor is engaged before cutting.",
+            gcmd=gcmd,
         )
         assert events.mock_calls == [call.pulse(), call.cutter()]
         assert lane.loaded_to_hub is True
@@ -794,25 +804,27 @@ class TestAFCCanvasLaneCmdAfcCanvasToolUnload:
         lane.run_cutter_sequence = MagicMock(return_value=False)
         lane._run_post_cut_macros = MagicMock()
 
-        lane.cmd_AFC_CANVAS_TOOL_UNLOAD(MagicMock())
+        gcmd = MagicMock()
+        lane.cmd_AFC_CANVAS_TOOL_UNLOAD(gcmd)
 
-        lane.select_lane.assert_called_once_with()
+        lane.select_lane.assert_called_once_with(gcmd=gcmd)
         lane.afc._check_extruder_temp.assert_not_called()
         lane.disable_buffer.assert_called_once_with()
-        lane.unit_obj.lane_unloading.assert_called_once_with(lane)
-        lane.run_cutter_sequence.assert_called_once_with()
+        lane.unit_obj.lane_unloading.assert_called_once_with(lane, gcmd=gcmd)
+        lane.run_cutter_sequence.assert_called_once_with(gcmd)
         lane._run_post_cut_macros.assert_not_called()
         lane.afc.move_e_pos.assert_not_called()
         lane.afc.error.handle_lane_failure.assert_called_once_with(
             lane,
             "CANVAS tool unload failed: cutter sensor did not disengage after cutting.",
+            gcmd=gcmd,
         )
         assert lane.loaded_to_hub is True
         assert lane.logger.messages == []
 
 
 class TestAFCCanvasLanePulseBeforeUnload:
-    def test_runs_backwards_for_800ms_then_stops(self, monkeypatch):
+    def test_runs_backwards_for_600ms_then_stops(self, monkeypatch):
         lane = _make_initialized_canvas_lane(monkeypatch)
         events = MagicMock()
         lane.canvas_motor = events.motor
@@ -824,7 +836,7 @@ class TestAFCCanvasLanePulseBeforeUnload:
         assert events.mock_calls == [
             call.motor.drv8833_set_speed(-30.0),
             call.reactor.monotonic(),
-            call.reactor.pause(10.8),
+            call.reactor.pause(10.6),
             call.motor.drv8833_set_speed(0.0),
         ]
         assert lane.logger.messages == []

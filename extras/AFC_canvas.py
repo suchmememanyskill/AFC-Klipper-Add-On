@@ -10,6 +10,8 @@ from extras.AFC_respond import AFCprompt
 if TYPE_CHECKING:
     from gcode import GCodeCommand
 
+    from extras.AFC_utils import AFCGcmd
+
 CONFIG_ERROR = getattr(configfile, "error", Exception)
 
 try:
@@ -24,6 +26,8 @@ except Exception:
 try:
     from extras.AFC_lane import (
         AFCMoveWarning,
+        AssistActive,
+        MoveDirection,
         SpeedMode,
         AFCHomingPoints,
         AFCLane,
@@ -81,30 +85,32 @@ class afcCanvas(afcUnit):
     def cmd_AFC_UNIT_TD_ONE_CALIBRATION(self, gcmd: GCodeCommand) -> None:
         self.cmd_UNIT_CALIBRATION(gcmd)
 
-    def calibrate_lane(self, cur_lane: AFCLane, tol: float) -> tuple[bool, str, float]:
+    def calibrate_lane(self, cur_lane: AFCLane, tol: float,
+                       gcmd: GCodeCommand) -> tuple[bool, str, float]:
         return False, self.CALIBRATION_UNSUPPORTED, 0.0
 
     def calibrate_bowden(
-        self, cur_lane: AFCLane, dis: float, tol: float,
+        self, cur_lane: AFCLane, dis: float, tol: float, gcmd: AFCGcmd,
     ) -> tuple[bool, str, float]:
         return False, self.CALIBRATION_UNSUPPORTED, 0.0
 
     def calibrate_td1(
-        self, cur_lane: AFCLane, dis: float, tol: float,
+        self, cur_lane: AFCLane, dis: float, tol: float, gcmd: AFCGcmd,
     ) -> tuple[bool, str, float]:
         return False, self.CALIBRATION_UNSUPPORTED, 0.0
 
-    def eject_lane(self, lane: AFCLane):
+    def eject_lane(self, lane: AFCLane, gcmd: AFCGcmd):
         try:
             getattr(lane, "move_with_odometer")(
                 -self.eject_distance,
                 self.eject_speed,
                 stop_condition=lambda: not bool(lane.prep_state),
+                gcmd=gcmd,
             )
         except TimeoutError:
             self.logger.warning(f"eject_lane: {lane.name} timed out")
 
-        getattr(lane, 'disengage_motors')(-1.0)
+        getattr(lane, 'disengage_motors')(-1.0, gcmd)
 
     def handle_connect(self):
         super().handle_connect()
@@ -120,7 +126,7 @@ class afcCanvas(afcUnit):
             pin.setup_start_value(1.0, 1.0)
         return pin
 
-    def prep_load(self, lane):
+    def prep_load(self, lane: AFCLane, gcmd: AFCGcmd):
         self.logger.debug(f"prep_load: {lane.name}")
         getattr(lane, "apply_canvas_led")(self.afc.led_loading)
 
@@ -129,29 +135,32 @@ class afcCanvas(afcUnit):
                 self.prep_distance,
                 self.prep_speed,
                 stop_condition=lambda: not bool(lane.prep_state),
+                gcmd=gcmd,
             )
         except TimeoutError:
             self.logger.warning(f"prep_load: {lane.name} timed out")
 
 
-    def prep_post_load(self, lane):
+    def prep_post_load(self, lane: AFCLane, gcmd: AFCGcmd):
         lane._load_state = lane.prep_state
         self.logger.debug(f"prep_post_load: {lane.name}")
         getattr(lane, "apply_canvas_led")(self.afc.led_ready)
-        getattr(lane, "disengage_motors")(1.0)
+        getattr(lane, "disengage_motors")(1.0, gcmd)
 
     def move_to_hub(
         self,
-        lane,
-        dist,
-        dir,
-        use_homing=True,
-        speed_mode=SpeedMode.LONG,
-        assist_active=None,
-    ):
+        lane: AFCLane,
+        dist: float,
+        dir: MoveDirection,
+        use_homing: bool=True,
+        speed_mode: SpeedMode=SpeedMode.LONG,
+        assist_active: AssistActive=AssistActive.DYNAMIC,
+        *,
+        gcmd: AFCGcmd,
+    ) -> tuple[bool, float|int, AFCMoveWarning]:
         move_distance = abs(dist) * float(dir)
         if not use_homing:
-            lane.move_advanced(move_distance, speed_mode)
+            lane.move_advanced(move_distance, speed_mode, gcmd=gcmd)
             return True, 0, AFCMoveWarning.NONE
 
         speed_data = lane.get_speed_accel(speed_mode)
@@ -166,7 +175,7 @@ class afcCanvas(afcUnit):
         chunk = max(getattr(lane, "short_move_dis", self.short_move_dis), 1.0)
         while remaining > 0:
             step = min(chunk, remaining)
-            lane.move(step * float(dir), speed, lane.short_moves_accel, False)
+            lane.move(step * float(dir), speed, lane.short_moves_accel, False, gcmd=gcmd)
             moved += step
             remaining -= step
             if bool(lane.get_toolhead_pre_sensor_state()) == target_state:
@@ -174,54 +183,57 @@ class afcCanvas(afcUnit):
 
         return False, moved, AFCMoveWarning.WARN
 
-    def load_then_home(self, lane, distance, assist_active, endstop):
+    def load_then_home(self, lane: AFCLane, distance: float, assist_active: AssistActive,
+                       endstop: AFCHomingPoints, gcmd: AFCGcmd
+                    ) -> tuple[bool, float|int, AFCMoveWarning]:
         speed_data = lane.get_speed_accel(SpeedMode.LONG)
         speed = speed_data[0] if isinstance(speed_data, tuple) else speed_data
-        return getattr(lane, "_canvas_move_until")(endstop, distance, speed)
+        return getattr(lane, "_canvas_move_until")(endstop, distance, speed, gcmd)
 
-    def lane_not_ready(self, lane: AFCLane) -> None:
+    def lane_not_ready(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         """
         Clear the CANVAS load state and turn off the empty lane's LEDs.
 
         :param lane: Lane to mark as empty
+        :param gcmd: command context, unused since LEDs are set via pins directly
         """
         self.logger.debug(f"lane_not_ready: {lane.name}")
         getattr(lane, "apply_canvas_led")(self.afc.led_off)
         lane._load_state = False
 
-    def lane_loaded(self, lane: AFCLane, force: bool = False) -> None:
+    def lane_loaded(self, lane: AFCLane, force: bool=False, *, gcmd: AFCGcmd) -> None:
         self.logger.debug(f"lane_loaded: {lane.name}")
         getattr(lane, "apply_canvas_led")(self.afc.led_ready)
 
-    def lane_unloaded(self, lane):
+    def lane_unloaded(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         self.logger.debug(f"lane_unloaded: {lane.name}")
         getattr(lane, "apply_canvas_led")(self.afc.led_off)
         lane._load_state = False
 
-    def lane_loading(self, lane):
+    def lane_loading(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         self.logger.debug(f"lane_loading: {lane.name}")
         getattr(lane, "apply_canvas_led")(self.afc.led_loading)
 
-    def lane_unloading(self, lane):
+    def lane_unloading(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         self.logger.debug(f"lane_unloading: {lane.name}")
         getattr(lane, "apply_canvas_led")(self.afc.led_unloading)
 
-    def lane_tool_loaded(self, lane):
+    def lane_tool_loaded(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         self.logger.debug(f"lane_tool_loaded: {lane.name}")
         getattr(lane, "apply_canvas_led")(self.afc.led_tool_loaded)
         lane.extruder_obj.set_status_led(self.afc.led_tool_loaded)
 
-    def lane_tool_unloaded(self, lane):
+    def lane_tool_unloaded(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         self.logger.debug(f"lane_tool_unloaded: {lane.name}")
         getattr(lane, "apply_canvas_led")(self.afc.led_ready)
         lane.extruder_obj.set_status_led(self.afc.led_tool_unloaded)
 
-    def lane_tool_loaded_idle(self, lane):
+    def lane_tool_loaded_idle(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         self.logger.debug(f"lane_tool_loaded_idle: {lane.name}")
         getattr(lane, "apply_canvas_led")(self.afc.led_tool_loaded_idle)
         lane.extruder_obj.set_status_led(self.afc.led_tool_loaded_idle)
 
-    def lane_fault(self, lane):
+    def lane_fault(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         self.logger.debug(f"lane_fault: {lane.name}")
         getattr(lane, "apply_canvas_led")(self.afc.led_fault)
 
@@ -256,6 +268,7 @@ class afcCanvas(afcUnit):
         delay: float,
         assignTcmd: bool,
         enable_movement: bool,
+        gcmd: AFCGcmd,
     ) -> bool:
         """
         Restore CANVAS lane state and report its tool mappings during PREP.
@@ -264,6 +277,7 @@ class afcCanvas(afcUnit):
         :param delay: Requested startup delay, unused by CANVAS
         :param assignTcmd: Whether to assign tool macros before reporting mappings
         :param enable_movement: Requested movement checks, unused by CANVAS
+        :param gcmd: command context, threaded through to LED and sync helpers
         :return type: True when the lane startup checks complete
         """
         # For now, ignore movement checks
@@ -274,20 +288,20 @@ class afcCanvas(afcUnit):
         cur_lane._load_state = prep_state
 
         if not prep_state:
-            self.lane_unloaded(cur_lane)
+            self.lane_unloaded(cur_lane, gcmd=gcmd)
             msg = "EMPTY READY FOR SPOOL"
         else:
-            self.lane_loaded(cur_lane)
+            self.lane_loaded(cur_lane, gcmd=gcmd)
             msg = "FILAMENT PRESENT"
 
             if (cur_lane.tool_loaded
                 and cur_lane.extruder_obj is not None
                 and cur_lane.extruder_obj.lane_loaded == cur_lane.name):
-                cur_lane.sync_to_extruder()
+                cur_lane.sync_to_extruder(gcmd=gcmd)
                 if self.afc.current == cur_lane.name:
-                    self.lane_tool_loaded(cur_lane)
+                    self.lane_tool_loaded(cur_lane, gcmd=gcmd)
                 else:
-                    self.lane_tool_loaded_idle(cur_lane)
+                    self.lane_tool_loaded_idle(cur_lane, gcmd=gcmd)
                 msg += " in ToolHead"
 
         if assignTcmd:

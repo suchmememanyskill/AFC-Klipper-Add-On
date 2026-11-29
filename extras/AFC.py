@@ -2514,7 +2514,7 @@ class afc:
         cur_lane.unit_obj.lane_unloading(cur_lane, gcmd=gcmd)
 
         if self.pre_unload_macro:
-            self.gcode.run_script_from_command(self.pre_unload_macro)
+            self.run_script(self.pre_unload_macro, gcmd)
 
         # Prepare the extruder and hotend for unloading.
         if (not cold_unload

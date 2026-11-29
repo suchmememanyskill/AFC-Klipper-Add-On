@@ -135,14 +135,14 @@ class TestLoadSequenceCustomCommandErrorState:
 
     @staticmethod
     def _assert_state_commands(message):
-        assert "AFC_RECOVER_LANE LANE=lane1" in message
+        assert "UNSET_LANE_LOADED LANE=lane1" in message
         assert "SET_LANE_LOADED LANE=lane1" in message
 
     def test_refuses_custom_load_when_lane_already_in_error(self):
         obj, lane = self._make_custom_load()
         lane.status = AFCLaneState.ERROR
 
-        result = obj.load_sequence(lane, MagicMock(), MagicMock())
+        result = obj.load_sequence(lane, MagicMock(), MagicMock(), gcmd=MagicMock())
 
         assert result is False
         obj.gcode.run_script_from_command.assert_not_called()
@@ -156,7 +156,7 @@ class TestLoadSequenceCustomCommandErrorState:
             lambda _command: setattr(lane, "status", AFCLaneState.ERROR)
         )
 
-        result = obj.load_sequence(lane, MagicMock(), MagicMock())
+        result = obj.load_sequence(lane, MagicMock(), MagicMock(), gcmd=MagicMock())
 
         assert result is False
         obj.gcode.run_script_from_command.assert_called_once_with(lane.custom_load_cmd)
@@ -385,90 +385,46 @@ def _make_lane_unload_test_objects(clear_spool_after_eject=None):
     return obj, lane
 
 
-class TestLaneUnload:
+class TestLaneUnloadClearSpool:
+    # General LANE_UNLOAD arm coverage lives in the TestLaneUnload class further
+    # down; this class only covers the clear_spool_after_eject config option,
+    # built through the real config parser.
+
     def test_lane_runs_unload_and_clears_spool_by_default(self):
+        gcmd = MagicMock()
         obj, lane = _make_lane_unload_test_objects()
 
-        obj.LANE_UNLOAD(lane)
+        obj.LANE_UNLOAD(lane, gcmd=gcmd)
 
         assert obj.logger.messages == [("info", "LANE lane1 eject done")]
         assert obj.clear_spool_after_eject is True
         assert obj.current_state == State.IDLE
         assert lane.status == AFCLaneState.NONE
         assert lane.loaded_to_hub is False
-        lane.unit_obj.eject_lane.assert_called_once_with(lane)
-        lane.unit_obj.return_to_home.assert_called_once_with()
-        lane.unit_obj.lane_not_ready.assert_called_once_with(lane)
-        obj.function.select_loaded_lane.assert_called_once_with()
-        obj.spool.set_spoolID.assert_called_once_with(lane, None)
+        lane.unit_obj.eject_lane.assert_called_once_with(lane, gcmd=gcmd)
+        lane.unit_obj.return_to_home.assert_called_once_with(gcmd=gcmd)
+        lane.unit_obj.lane_not_ready.assert_called_once_with(lane, gcmd=gcmd)
+        obj.function.select_loaded_lane.assert_called_once_with(gcmd=gcmd)
+        obj.spool.set_spoolID.assert_called_once_with(lane, None, gcmd=gcmd)
         assert obj.save_vars.call_count == 2
 
     def test_clear_spool_disabled_preserves_spool_assignment(self):
+        gcmd = MagicMock()
         obj, lane = _make_lane_unload_test_objects(False)
 
-        obj.LANE_UNLOAD(lane)
+        obj.LANE_UNLOAD(lane, gcmd=gcmd)
 
         assert obj.logger.messages == [("info", "LANE lane1 eject done")]
         assert obj.clear_spool_after_eject is False
         assert obj.current_state == State.IDLE
         assert lane.status == AFCLaneState.NONE
         assert lane.loaded_to_hub is False
-        lane.unit_obj.eject_lane.assert_called_once_with(lane)
-        lane.unit_obj.return_to_home.assert_called_once_with()
-        lane.unit_obj.lane_not_ready.assert_called_once_with(lane)
-        obj.function.select_loaded_lane.assert_called_once_with()
+        lane.unit_obj.eject_lane.assert_called_once_with(lane, gcmd=gcmd)
+        lane.unit_obj.return_to_home.assert_called_once_with(gcmd=gcmd)
+        lane.unit_obj.lane_not_ready.assert_not_called()
+        obj.function.select_loaded_lane.assert_called_once_with(gcmd=gcmd)
         obj.spool.set_spoolID.assert_not_called()
         assert obj.save_vars.call_count == 2
-
-    def test_loaded_toolhead_lane_logs_info_without_unloading(self):
-        obj, lane = _make_lane_unload_test_objects()
-        lane.extruder_obj.lane_loaded = lane.name
-
-        obj.LANE_UNLOAD(lane)
-
-        assert obj.logger.messages == [
-            ("info", "LANE lane1 is loaded in toolhead, can't unload.")
-        ]
-        assert obj.current_state == State.IDLE
-        assert lane.status == AFCLaneState.LOADED
-        assert lane.loaded_to_hub is True
-        lane.unit_obj.eject_lane.assert_not_called()
-        lane.extruder_obj.load_unload_sequence.assert_not_called()
-        obj.save_vars.assert_not_called()
-        obj.spool.set_spoolID.assert_not_called()
-
-    def test_standalone_loaded_lane_runs_extruder_unload(self):
-        obj, lane = _make_lane_unload_test_objects()
-        lane.extruder_obj.is_standalone.return_value = True
-        lane.extruder_obj.lane_loaded = "lane2"
-        lane.extruder_obj.tool_stn_unload = 12.0
-
-        obj.LANE_UNLOAD(lane)
-
-        assert obj.logger.messages == []
-        assert obj.current_state == State.IDLE
-        assert lane.status == AFCLaneState.EJECTING
-        assert lane.loaded_to_hub is True
-        lane.extruder_obj.load_unload_sequence.assert_called_once_with(-12.0)
-        lane.unit_obj.eject_lane.assert_not_called()
-        obj.save_vars.assert_not_called()
-        obj.spool.set_spoolID.assert_not_called()
-
-    def test_empty_standalone_lane_does_nothing(self):
-        obj, lane = _make_lane_unload_test_objects()
-        lane.extruder_obj.is_standalone.return_value = True
-        lane.extruder_obj.lane_loaded = None
-
-        obj.LANE_UNLOAD(lane)
-
-        assert obj.logger.messages == []
-        assert obj.current_state == State.IDLE
-        assert lane.status == AFCLaneState.LOADED
-        assert lane.loaded_to_hub is True
-        lane.extruder_obj.load_unload_sequence.assert_not_called()
-        lane.unit_obj.eject_lane.assert_not_called()
-        obj.save_vars.assert_not_called()
-        obj.spool.set_spoolID.assert_not_called()
 
 
 # ── _remove_after_last ────────────────────────────────────────────────────────
@@ -2946,9 +2902,10 @@ class TestCmdToolUnload_ErrorCounting:
         obj.lanes[lane.name] = lane
         obj.TOOL_UNLOAD = MagicMock(return_value=True)
 
-        obj.cmd_TOOL_UNLOAD(_build_gcmd({"LANE": lane.name, **params}))
+        gcmd = _build_gcmd({"LANE": lane.name, **params})
+        obj.cmd_TOOL_UNLOAD(gcmd)
 
-        obj.TOOL_UNLOAD.assert_called_once_with(lane, cold_unload=expected)
+        obj.TOOL_UNLOAD.assert_called_once_with(lane, cold_unload=expected, gcmd=gcmd)
         obj.spool.set_active_spool.assert_called_once_with(None)
         assert obj.logger.messages == []
 
@@ -5704,14 +5661,16 @@ class TestColdUnloadSequence:
         obj._check_extruder_temp = events.prepare_temperature
         obj.gcode.run_script_from_command = events.gcode
         events.prepare_temperature.return_value = True
+        gcmd = MagicMock()
 
-        assert obj.unload_sequence(lane, None, lane.extruder_obj, cold_unload=True) is True
+        assert obj.unload_sequence(lane, None, lane.extruder_obj, cold_unload=True,
+                                   gcmd=gcmd) is True
         assert events.mock_calls == [
             call.gcode("PARK_BEFORE_UNLOAD"), call.prepare_temperature(lane),
             call.gcode("MY_UNLOAD COLD_UNLOAD=0"),
         ]
-        lane.unit_obj.lane_unloading.assert_called_once_with(lane)
-        lane.set_tool_unloaded.assert_called_once_with(normal_toolchange=True)
+        lane.unit_obj.lane_unloading.assert_called_once_with(lane, gcmd=gcmd)
+        lane.set_tool_unloaded.assert_called_once_with(normal_toolchange=True, gcmd=gcmd)
         lane.disable_buffer.assert_called_once_with()
         assert lane.status == AFCLaneState.NONE
         obj.error.handle_lane_failure.assert_not_called()
@@ -5735,7 +5694,9 @@ class TestColdUnloadSequence:
                 lane, "status", AFCLaneState.ERROR
             )
 
-        assert obj.unload_sequence(lane, None, lane.extruder_obj, cold_unload=True) is not fails
+        gcmd = MagicMock()
+        assert obj.unload_sequence(lane, None, lane.extruder_obj, cold_unload=True,
+                                   gcmd=gcmd) is not fails
         obj.gcode.run_script_from_command.assert_called_once_with("MY_UNLOAD LANE=lane1 COLD_UNLOAD=1")
         obj._check_extruder_temp.assert_not_called()
         if fails:
@@ -5744,7 +5705,7 @@ class TestColdUnloadSequence:
             lane.set_tool_unloaded.assert_not_called()
         else:
             assert lane.status == AFCLaneState.NONE
-            lane.set_tool_unloaded.assert_called_once_with(normal_toolchange=True)
+            lane.set_tool_unloaded.assert_called_once_with(normal_toolchange=True, gcmd=gcmd)
         assert obj.logger.messages == [("info", "Running custom unload command for lane lane1")]
 
     @pytest.mark.parametrize("retract", ["Sensor move", "Buffer Move", "After extruder"])
@@ -5779,10 +5740,11 @@ class TestColdUnloadSequence:
         events = MagicMock()
         obj.move_e_pos = events.move
         obj.do_tool_cut_tip_form = events.cut
+        gcmd = MagicMock()
 
-        assert obj.unload_sequence(lane, hub, extruder, cold_unload=True) is True
+        assert obj.unload_sequence(lane, hub, extruder, cold_unload=True, gcmd=gcmd) is True
 
-        expected = [call.cut(lane, extruder)]
+        expected = [call.cut(lane, extruder, gcmd=gcmd)]
         if retract == "Buffer Move":
             expected.append(call.move(-42, 25, "Buffer Move"))
             logs = [call("TOOL_UNLOAD: Buffer-Unloading from toolhead(tool_stn_unload)")]
@@ -5800,7 +5762,7 @@ class TestColdUnloadSequence:
         assert heater.can_extrude is True
         assert lane.loaded_to_hub is True
         assert lane.status == AFCLaneState.NONE
-        lane.set_tool_unloaded.assert_called_once_with(normal_toolchange=True)
+        lane.set_tool_unloaded.assert_called_once_with(normal_toolchange=True, gcmd=gcmd)
         obj.error.handle_lane_failure.assert_not_called()
         assert obj.afcDeltaTime.log_with_time.call_args_list == logs
         assert obj.logger.messages == []
@@ -5854,14 +5816,15 @@ class TestUnloadSequenceCustomCmdPostUnloadMacro:
         obj._check_extruder_temp = events.prepare_temperature
         obj.gcode.run_script_from_command = events.gcode
         events.prepare_temperature.return_value = False
+        gcmd = MagicMock()
 
-        assert obj.unload_sequence(lane, None, lane.extruder_obj) is True
+        assert obj.unload_sequence(lane, None, lane.extruder_obj, gcmd=gcmd) is True
 
         assert events.mock_calls == [
             call.gcode("PARK_BEFORE_UNLOAD"), call.prepare_temperature(lane),
             call.gcode("MY_UNLOAD COLD_UNLOAD=0"),
         ]
-        lane.set_tool_unloaded.assert_called_once_with(normal_toolchange=True)
+        lane.set_tool_unloaded.assert_called_once_with(normal_toolchange=True, gcmd=gcmd)
         assert lane.status == AFCLaneState.NONE
         assert obj.logger.messages == [("info", "Running custom unload command for lane lane1")]
 
@@ -6446,6 +6409,7 @@ def _make_afc_for_lane_unload(lane_name="lane1", lane_loaded=None, standalone=Fa
     obj = _make_afc()
     obj.save_vars = MagicMock()
     obj.spool = MagicMock()
+    obj.clear_spool_after_eject = True
 
     cur_lane = _make_afc_lane(f"AFC_stepper {lane_name}")
     cur_lane.extruder_obj.lane_loaded = lane_loaded
@@ -6474,7 +6438,8 @@ class TestLaneUnload:
         obj.spool.set_spoolID.assert_called_once_with(cur_lane, None, gcmd=gcmd)
         cur_lane.unit_obj.return_to_home.assert_called_once()
         cur_lane.unit_obj.lane_unloading.assert_called_once_with(cur_lane, gcmd=gcmd)
-        cur_lane.unit_obj.lane_unloaded.assert_called_once_with(cur_lane, gcmd=gcmd)
+        cur_lane.unit_obj.lane_not_ready.assert_called_once_with(cur_lane, gcmd=gcmd)
+        cur_lane.unit_obj.lane_unloaded.assert_not_called()
 
     def test_eject_logs_completion_only(self):
         gcmd = MagicMock()

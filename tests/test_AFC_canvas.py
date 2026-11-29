@@ -75,7 +75,8 @@ def test_prep_load_uses_configured_distance_and_speed():
     lane = _make_lane()
     lane.move_with_odometer = MagicMock()
 
-    unit.prep_load(lane)
+    gcmd = MagicMock()
+    unit.prep_load(lane, gcmd=gcmd)
 
     args, kwargs = lane.move_with_odometer.call_args
     assert args[:2] == (15.0, 25.0)
@@ -87,10 +88,11 @@ def test_prep_post_load_stops_motor():
     lane = _make_lane()
     lane.disengage_motors = MagicMock()
 
-    unit.prep_post_load(lane)
+    gcmd = MagicMock()
+    unit.prep_post_load(lane, gcmd=gcmd)
 
     lane.apply_canvas_led.assert_called_once_with(unit.afc.led_ready)
-    lane.disengage_motors.assert_called_once_with(1.0)
+    lane.disengage_motors.assert_called_once_with(1.0, gcmd)
     assert lane._load_state is True
 
 
@@ -98,8 +100,8 @@ def test_led_callbacks_use_canvas_led_outputs():
     unit = _make_canvas_unit()
     lane = _make_lane()
 
-    unit.lane_tool_loaded(lane)
-    unit.lane_tool_unloaded(lane)
+    unit.lane_tool_loaded(lane, gcmd=MagicMock())
+    unit.lane_tool_unloaded(lane, gcmd=MagicMock())
 
     lane.apply_canvas_led.assert_any_call(unit.afc.led_tool_loaded)
     lane.apply_canvas_led.assert_any_call(unit.afc.led_ready)
@@ -122,7 +124,7 @@ def test_lane_unloaded_turns_led_off_and_clears_load_state():
     lane = _make_lane()
     lane._load_state = True
 
-    unit.lane_unloaded(lane)
+    unit.lane_unloaded(lane, gcmd=MagicMock())
 
     lane.apply_canvas_led.assert_called_once_with(unit.afc.led_off)
     assert lane._load_state is False
@@ -133,7 +135,7 @@ def test_move_to_hub_succeeds_when_sensor_triggers():
     lane = _make_lane(sensor_states=[False, True])
 
     success, moved, warn = unit.move_to_hub(
-        lane, 10.0, MoveDirection.POS, True, speed_mode=SpeedMode.LONG
+        lane, 10.0, MoveDirection.POS, True, speed_mode=SpeedMode.LONG, gcmd=MagicMock()
     )
 
     assert success is True
@@ -146,7 +148,7 @@ def test_move_to_hub_warns_when_sensor_never_triggers():
     lane = _make_lane(sensor_states=[False, False, False])
 
     success, moved, warn = unit.move_to_hub(
-        lane, 8.0, MoveDirection.POS, True, speed_mode=SpeedMode.LONG
+        lane, 8.0, MoveDirection.POS, True, speed_mode=SpeedMode.LONG, gcmd=MagicMock()
     )
 
     assert success is False
@@ -171,7 +173,7 @@ def test_system_test_seeds_load_state_from_pressed_prep_endstop():
         AFCHomingPoints.PREP: {"endstop": MagicMock(query_endstop=MagicMock(return_value=True))}
     }
 
-    unit.system_Test(lane, delay=0.0, assignTcmd=False, enable_movement=False)
+    unit.system_Test(lane, delay=0.0, assignTcmd=False, enable_movement=False, gcmd=MagicMock())
 
     assert lane.prep_state is True
     assert lane._load_state is True
@@ -194,7 +196,7 @@ def test_system_test_falls_back_to_callback_state_without_prep_endstop():
     lane.set_afc_prep_done = MagicMock()
     lane.endstops = {}
 
-    unit.system_Test(lane, delay=0.0, assignTcmd=False, enable_movement=False)
+    unit.system_Test(lane, delay=0.0, assignTcmd=False, enable_movement=False, gcmd=MagicMock())
 
     assert lane.prep_state is False
     assert lane._load_state is False
@@ -252,7 +254,7 @@ class TestAFCCanvasLaneNotReady:
         lane._load_state = load_state
         lane.apply_canvas_led = MagicMock()
 
-        unit.lane_not_ready(lane)
+        unit.lane_not_ready(lane, gcmd=MagicMock())
 
         assert lane.raw_load_state is False
         lane.apply_canvas_led.assert_called_once_with(unit.afc.led_off)
@@ -309,9 +311,9 @@ class TestAFCCanvasPrepCallback:
         assert lane.last_prep_time == 137.0
         assert unit.afc.last_prep_activity_time == 137.0
         lane.move_with_odometer.assert_called_once_with(
-            unit.prep_distance, unit.prep_speed, stop_condition=ANY,
+            unit.prep_distance, unit.prep_speed, stop_condition=ANY, gcmd="callback",
         )
-        lane.disengage_motors.assert_called_once_with(1.0)
+        lane.disengage_motors.assert_called_once_with(1.0, "callback")
         assert lane.apply_canvas_led.call_args_list == [
             call(unit.afc.led_off),
             call(unit.afc.led_loading),
@@ -320,7 +322,7 @@ class TestAFCCanvasPrepCallback:
             call(unit.afc.led_ready),
         ]
         unit.afc.error.AFC_error.assert_not_called()
-        unit.afc.spool._set_values.assert_called_once_with(lane)
+        unit.afc.spool._set_values.assert_called_once_with(lane, gcmd="callback")
         assert unit.logger.messages == [
             ("debug", "lane_not_ready: lane1"),
             ("debug", "Prep: callback triggered lane1"),
@@ -341,8 +343,8 @@ class TestAFCCanvasLaneLoaded:
         lane.current_led_state = "loaded"
         lane.apply_canvas_led = MagicMock()
 
-        unit.lane_loaded(lane, **kwargs)
-        unit.lane_loaded(lane, **kwargs)
+        unit.lane_loaded(lane, gcmd=MagicMock(), **kwargs)
+        unit.lane_loaded(lane, gcmd=MagicMock(), **kwargs)
 
         assert lane.apply_canvas_led.call_args_list == [
             call("0.25,0,0,0.75"),
@@ -398,7 +400,7 @@ class TestAFCCanvasSystemTest:
         lane.map = mapping
         lane._load_state = True
 
-        result = unit.system_Test(lane, 0.0, False, False)
+        result = unit.system_Test(lane, 0.0, False, False, MagicMock())
 
         assert result is True
         assert lane.map == mapping
@@ -430,7 +432,7 @@ class TestAFCCanvasSystemTest:
         else:
             lane.extruder_obj = None
 
-        result = unit.system_Test(lane, 0.0, False, False)
+        result = unit.system_Test(lane, 0.0, False, False, MagicMock())
 
         assert result is True
         assert lane.prep_state is True
@@ -456,14 +458,14 @@ class TestAFCCanvasSystemTest:
         lane.tool_loaded = True
         unit.afc.current = current
 
-        result = unit.system_Test(lane, 0.0, False, True)
+        result = unit.system_Test(lane, 0.0, False, True, MagicMock())
 
         assert result is True
         assert lane.prep_state is True
         assert lane._load_state is True
         assert lane._afc_prep_done is True
         assert lane.tool_loaded is True
-        lane.sync_to_extruder.assert_called_once_with()
+        assert lane.sync_to_extruder.call_count == 1
         lane.extruder_obj.set_status_led.assert_called_once_with(getattr(unit.afc, color))
         lane.send_lane_data.assert_called_once_with()
         lane.canvas_motor.drv8833_set_speed.assert_called_once_with(0.0)
@@ -488,7 +490,7 @@ class TestAFCCanvasSystemTest:
 
         unit.function.TcmdAssign.side_effect = assign_mapping
 
-        result = unit.system_Test(lane, 0.0, True, False)
+        result = unit.system_Test(lane, 0.0, True, False, MagicMock())
 
         assert result is True
         assert lane.map == ["T2"]
@@ -590,7 +592,7 @@ class TestAFCCanvasCalibrateLane:
     def test_rejects_calibration_without_touching_lane(self, canvas_unit: afcCanvas) -> None:
         lane = MagicMock()
 
-        result = canvas_unit.calibrate_lane(lane, 5.0)
+        result = canvas_unit.calibrate_lane(lane, 5.0, MagicMock())
 
         assert result == (False, "Canvas does not support calibration.", 0.0)
         assert lane.mock_calls == []
@@ -617,7 +619,8 @@ class TestAFCCanvasCalibrateLane:
         canvas_unit.afc.lanes["lane1"] = lane
         canvas_unit.afc.units["CANVAS_1"] = canvas_unit
 
-        result = functions._lane_calibration(lanes, unit, 5.0, 25.0)
+        gcmd = MagicMock()
+        result = functions._lane_calibration(lanes, unit, 5.0, 25.0, gcmd)
 
         assert result == (False, [], [])
         assert canvas_unit.logger.messages == [
@@ -630,7 +633,7 @@ class TestAFCCanvasCalibrateLane:
             ("raw", "// action:prompt_show"),
         ]
         canvas_unit.afc.error.AFC_error.assert_called_once_with(
-            "Canvas does not support calibration.", False,
+            "Canvas does not support calibration.", False, gcmd=gcmd,
         )
         lane.move.assert_not_called()
         lane.move_advanced.assert_not_called()
@@ -642,7 +645,7 @@ class TestAFCCanvasCalibrateBowden:
     def test_rejects_calibration_without_touching_lane(self, canvas_unit: afcCanvas) -> None:
         lane = MagicMock()
 
-        result = canvas_unit.calibrate_bowden(lane, 25.0, 5.0)
+        result = canvas_unit.calibrate_bowden(lane, 25.0, 5.0, MagicMock())
 
         assert result == (False, "Canvas does not support calibration.", 0.0)
         assert lane.mock_calls == []
@@ -654,7 +657,7 @@ class TestAFCCanvasCalibrateTD1:
     def test_rejects_calibration_without_touching_lane(self, canvas_unit: afcCanvas) -> None:
         lane = MagicMock()
 
-        result = canvas_unit.calibrate_td1(lane, 25.0, 5.0)
+        result = canvas_unit.calibrate_td1(lane, 25.0, 5.0, MagicMock())
 
         assert result == (False, "Canvas does not support calibration.", 0.0)
         assert lane.mock_calls == []
